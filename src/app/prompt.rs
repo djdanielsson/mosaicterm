@@ -87,7 +87,13 @@ pub fn build_prompt_segments(
                         left_context = format!("({}) ", context_str);
                     }
                     if let Some(git) = &session.git_context {
-                        right_context = format!(" [{}]", git);
+                        // The default prompt format already ends with a space,
+                        // so don't add a second one before the git segment.
+                        if base_prompt.ends_with(' ') {
+                            right_context = format!("[{}]", git);
+                        } else {
+                            right_context = format!(" [{}]", git);
+                        }
                     }
                 }
 

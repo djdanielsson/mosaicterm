@@ -197,6 +197,28 @@ impl ScreenBuffer {
         self.cursor_col = 0;
     }
 
+    /// Extract the visible screen contents as plain text, trimming trailing
+    /// whitespace on each row and leading/trailing blank rows.
+    fn text(&self) -> String {
+        let lines: Vec<String> = self
+            .grid
+            .iter()
+            .map(|row| {
+                let mut line: String = row.iter().map(|cell| cell.ch).collect();
+                let trimmed_len = line.trim_end().len();
+                line.truncate(trimmed_len);
+                line
+            })
+            .collect();
+
+        let first = lines.iter().position(|line| !line.is_empty());
+        let last = lines.iter().rposition(|line| !line.is_empty());
+        match (first, last) {
+            (Some(first), Some(last)) if first <= last => lines[first..=last].join("\n"),
+            _ => String::new(),
+        }
+    }
+
     fn clear_from_cursor_to_end_of_screen(&mut self) {
         let blank = Cell {
             ch: ' ',
@@ -583,6 +605,14 @@ impl TuiOverlay {
     /// Check if the TUI app has exited
     pub fn has_exited(&self) -> bool {
         self.has_exited
+    }
+
+    /// Snapshot the current screen contents as plain text.
+    ///
+    /// Used to preserve output for commands that never enter the alternate
+    /// screen (for example, a failed TUI command or a short-lived program).
+    pub fn screen_text(&self) -> String {
+        self.screen_buffer.text()
     }
 
     /// Get the current buffer dimensions for PTY size reporting
@@ -1445,6 +1475,13 @@ mod tests {
     fn test_tui_overlay_add_raw_output() {
         let mut overlay = TuiOverlay::new();
         overlay.add_raw_output(b"Hello\nWorld");
+    }
+
+    #[test]
+    fn test_tui_overlay_screen_text_snapshot() {
+        let mut overlay = TuiOverlay::new();
+        overlay.add_raw_output(b"line one\nline two");
+        assert_eq!(overlay.screen_text(), "line one\nline two");
     }
 
     #[test]

@@ -397,9 +397,26 @@ const EMBEDDED_ICON_PNG: &[u8] = include_bytes!("../icon.png");
 /// Load the embedded icon.png, falling back to a generated procedural icon.
 fn load_or_create_window_icon() -> eframe::egui::IconData {
     if let Ok(img) = image::load_from_memory(EMBEDDED_ICON_PNG) {
+        // Window icons larger than 256px exceed the X11 maximum request size
+        // on some servers (and are wasteful everywhere else), so scale the
+        // 2048px source asset down before handing it to winit.
+        const MAX_ICON_SIZE: u32 = 256;
+        let (orig_width, orig_height) = (img.width(), img.height());
+        let img = if orig_width > MAX_ICON_SIZE || orig_height > MAX_ICON_SIZE {
+            img.resize(
+                MAX_ICON_SIZE,
+                MAX_ICON_SIZE,
+                image::imageops::FilterType::Triangle,
+            )
+        } else {
+            img
+        };
         let rgba = img.to_rgba8();
         let (width, height) = rgba.dimensions();
-        info!("Loaded embedded window icon ({}x{})", width, height);
+        info!(
+            "Loaded embedded window icon ({}x{}, scaled from {}x{})",
+            width, height, orig_width, orig_height
+        );
         return eframe::egui::IconData {
             rgba: rgba.into_raw(),
             width,
@@ -492,6 +509,14 @@ mod tests {
         assert_eq!(icon.width, 32);
         assert_eq!(icon.height, 32);
         assert_eq!(icon.rgba.len(), 32 * 32 * 4); // RGBA = 4 bytes per pixel
+    }
+
+    #[test]
+    fn test_embedded_window_icon_is_scaled_for_x11() {
+        let icon = load_or_create_window_icon();
+        assert!(icon.width <= 256);
+        assert!(icon.height <= 256);
+        assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
     }
 
     #[test]

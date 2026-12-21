@@ -24,6 +24,13 @@ enum EscapeState {
     Osc,
     /// Saw ESC inside an OSC sequence (possible ST = ESC \).
     OscEscapeSeen,
+    /// Inside a control string such as DCS/APC/PM/SOS, terminated by ST.
+    StringSequence,
+    /// Saw ESC inside a control string (possible ST = ESC \).
+    StringSequenceEscapeSeen,
+    /// Saw ESC followed by an intermediate byte (e.g. ESC ( or ESC #);
+    /// one final byte still needs to be consumed.
+    EscapeIntermediate,
 }
 
 /// Output processor for terminal streams
@@ -197,9 +204,17 @@ impl OutputProcessor {
                     match ch {
                         '[' => self.escape_state = EscapeState::Csi,
                         ']' => self.escape_state = EscapeState::Osc,
-                        // Two-character sequences: ESC ( ESC ) ESC = ESC > ESC M etc.
-                        '(' | ')' | '*' | '+' | '=' | '>' | 'M' | '7' | '8' | 'c' | 'D' | 'E'
-                        | 'H' | 'N' | 'O' => {
+                        // Control strings terminated by ST (ESC \).
+                        'P' | '^' | '_' | 'X' => {
+                            self.escape_state = EscapeState::StringSequence;
+                        }
+                        // Intermediate bytes (0x20..=0x2F), e.g. ESC ( B or ESC # 8.
+                        // These are three-byte sequences: consume one final byte too.
+                        '\x20'..='/' => {
+                            self.escape_state = EscapeState::EscapeIntermediate;
+                        }
+                        // Two-character sequences: ESC = ESC > ESC M etc.
+                        '=' | '>' | 'M' | '7' | '8' | 'c' | 'D' | 'E' | 'H' | 'N' | 'O' => {
                             // Discard the sequence
                             self.escape_state = EscapeState::None;
                             self.escape_buf.clear();
@@ -210,6 +225,12 @@ impl OutputProcessor {
                             self.escape_buf.clear();
                         }
                     }
+                }
+
+                // ----- Final byte of an ESC + intermediate sequence -----
+                EscapeState::EscapeIntermediate => {
+                    self.escape_buf.clear();
+                    self.escape_state = EscapeState::None;
                 }
 
                 // ----- CSI sequence: ESC [ params letter -----
@@ -271,6 +292,31 @@ impl OutputProcessor {
                         self.escape_buf.push('\x1b');
                         // Re-process this character in the Escape state
                         // (don't increment i)
+                        continue;
+                    }
+                }
+
+                // ----- DCS/APC/PM/SOS string: discard until ST (ESC \) -----
+                EscapeState::StringSequence => match ch {
+                    '\x1b' => self.escape_state = EscapeState::StringSequenceEscapeSeen,
+                    '\x07' => {
+                        // Some programs terminate control strings with BEL.
+                        self.escape_state = EscapeState::None;
+                    }
+                    _ => {
+                        if self.escape_buf.len() < 4096 {
+                            self.escape_buf.push(ch);
+                        }
+                    }
+                },
+                EscapeState::StringSequenceEscapeSeen => {
+                    if ch == '\\' {
+                        self.escape_buf.clear();
+                        self.escape_state = EscapeState::None;
+                    } else {
+                        self.escape_buf.clear();
+                        self.escape_state = EscapeState::Escape;
+                        self.escape_buf.push('\x1b');
                         continue;
                     }
                 }
@@ -879,5 +925,40 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "Red text");
         assert!(!lines[0].ansi_codes.is_empty());
+    }
+
+    #[test]
+    fn test_escape_intermediate_charset_sequences_are_discarded() {
+        let mut processor = OutputProcessor::new();
+
+        // `tput sgr0` emits ESC ( B to select the ASCII charset.
+        let data = b"hi\x1b(B\x1b)0\n";
+        let chunk = OutputChunk {
+            data: data.to_vec(),
+            timestamp: Utc::now(),
+            stream_type: StreamType::Stdout,
+            is_complete: true,
+        };
+
+        let lines = processor.process_chunk(chunk).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "hi");
+    }
+
+    #[test]
+    fn test_dcs_sequence_is_discarded_until_st() {
+        let mut processor = OutputProcessor::new();
+
+        let data = b"a\x1bPq#0;2;0;0;0\x1b\\b\n";
+        let chunk = OutputChunk {
+            data: data.to_vec(),
+            timestamp: Utc::now(),
+            stream_type: StreamType::Stdout,
+            is_complete: true,
+        };
+
+        let lines = processor.process_chunk(chunk).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "ab");
     }
 }

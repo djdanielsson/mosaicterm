@@ -146,6 +146,10 @@ struct PaneSession {
     interrupted: bool,
     clear_pending_block: bool,
     shell_had_children: bool,
+    /// Text of the currently displayed, not-yet-newline-terminated output line.
+    /// It is kept as the last line of the pending block and replaced as more
+    /// output arrives or when the line completes.
+    live_partial_line: Option<String>,
     tui_overlay: mosaicterm::ui::TuiOverlay,
     ssh_prompt_overlay: mosaicterm::ui::SshPromptOverlay,
     ssh_prompt_buffer: String,
@@ -213,6 +217,11 @@ pub struct MosaicTermApp {
     show_session_restore_dialog: bool,
     /// Pending sessions to offer for restore
     pending_restore_sessions: Vec<mosaicterm::session::tmux_backend::SessionInfo>,
+    /// Set when a context menu is opened this frame so the outside-click
+    /// handler does not immediately close it on the opening click.
+    context_menu_just_opened: bool,
+    /// Request scrolling the command history to the newest block.
+    scroll_history_to_bottom: bool,
 }
 
 /// Detected tool availability on the system
@@ -744,9 +753,8 @@ impl MosaicTermApp {
             .await;
         });
 
-        // Initialize StateManager and add demo commands directly
-        let mut state_manager = StateManager::new();
-        Self::add_demo_commands(&mut state_manager);
+        // Initialize StateManager
+        let state_manager = StateManager::new();
         let session_id = state_manager
             .active_session()
             .expect("default session")
@@ -833,6 +841,8 @@ impl MosaicTermApp {
             tmux_manager,
             show_session_restore_dialog,
             pending_restore_sessions,
+            context_menu_just_opened: false,
+            scroll_history_to_bottom: false,
         }
     }
 
@@ -846,40 +856,6 @@ impl MosaicTermApp {
         app.ui_colors = mosaicterm::ui::UiColors::from_theme(&runtime_config.config().ui.theme);
         app.runtime_config = runtime_config;
         app
-    }
-
-    /// Add demo commands to state manager for initial UI display
-    fn add_demo_commands(state_manager: &mut StateManager) {
-        let demo_commands = vec![
-            ("pwd", "Current working directory"),
-            ("ls -la", "List all files with details"),
-            ("echo 'Hello from MosaicTerm!'", "Print a greeting message"),
-        ];
-
-        let working_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
-
-        for (cmd, _description) in demo_commands {
-            let mut block =
-                mosaicterm::models::CommandBlock::new(cmd.to_string(), working_dir.clone());
-
-            // Simulate some output for demo
-            if cmd == "pwd" {
-                block.add_output_line(mosaicterm::models::OutputLine::new(
-                    working_dir.to_string_lossy(),
-                ));
-                block.mark_completed(std::time::Duration::from_millis(50));
-            } else if cmd == "echo 'Hello from MosaicTerm!'" {
-                block.add_output_line(mosaicterm::models::OutputLine::new(
-                    "Hello from MosaicTerm!",
-                ));
-                block.mark_completed(std::time::Duration::from_millis(25));
-            } else {
-                block.mark_running();
-            }
-
-            // Add directly to state manager (single source of truth)
-            state_manager.add_command_block(block);
-        }
     }
 
     fn initial_working_dir(config: &TerminalConfig) -> PathBuf {
@@ -958,9 +934,11 @@ impl MosaicTermApp {
         self.pane.pending_block = Some(command_block.id.clone());
         self.pane.expect_command_echo = true;
         self.pane.shell_had_children = false;
+        self.pane.live_partial_line = None;
         self.state_manager.add_command_block(command_block);
         self.state_manager.set_last_command_time();
         self.set_status_message(None);
+        self.scroll_history_to_bottom = true;
 
         if is_tui {
             self.pane.tui_overlay.start(command, handle.id);
@@ -1553,123 +1531,120 @@ impl MosaicTermApp {
 
     /// Render context menu for command blocks
     fn render_context_menu(&mut self, ctx: &egui::Context) {
+        let just_opened = std::mem::take(&mut self.context_menu_just_opened);
+
         // Check if we have an active context menu
-        if let Some(block_id) = &self
+        let Some(block_id) = self
             .command_blocks
             .interaction_state()
             .context_menu_block
             .clone()
-        {
-            if let Some(menu_pos) = self.command_blocks.interaction_state().context_menu_pos {
-                // Find the command block and extract all data before borrowing self mutably
-                let block_data = {
-                    let command_history = self.state_manager.get_command_history();
-                    command_history
-                        .iter()
-                        .find(|b| &b.id == block_id)
-                        .map(|block| {
-                            (
-                                block.command.clone(),
-                                block.status,
-                                block
-                                    .output
-                                    .iter()
-                                    .map(|line| line.text.clone())
-                                    .collect::<Vec<_>>(),
-                            )
-                        })
-                };
-                if let Some((command, status, output_lines)) = block_data {
-                    // Create context menu
-                    let mut menu_open = true;
-                    egui::Window::new("Context Menu")
-                        .fixed_pos(menu_pos)
-                        .resizable(false)
-                        .collapsible(false)
-                        .title_bar(false)
-                        .show(ctx, |ui| {
-                            ui.set_min_width(150.0);
+        else {
+            return;
+        };
+        let Some(menu_pos) = self.command_blocks.interaction_state().context_menu_pos else {
+            return;
+        };
 
-                            if ui
-                                .add_enabled(
-                                    self.can_submit_command(),
-                                    egui::Button::new("🔄 Rerun Command"),
-                                )
-                                .clicked()
-                            {
-                                match executor::block_on(self.handle_command_input(command.clone()))
-                                {
-                                    Ok(()) => {
-                                        self.pane.input_prompt.add_to_history(command.clone())
-                                    }
-                                    Err(error) => self.set_status_message(Some(error.to_string())),
-                                }
-                                menu_open = false;
-                            }
+        // Find the command block and extract all data before borrowing self mutably
+        let block_data = {
+            let command_history = self.state_manager.get_command_history();
+            command_history
+                .iter()
+                .find(|b| b.id == block_id)
+                .map(|block| {
+                    (
+                        block.command.clone(),
+                        block.status,
+                        block
+                            .output
+                            .iter()
+                            .map(|line| line.text.clone())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+        };
+        let Some((command, status, output_lines)) = block_data else {
+            return;
+        };
 
-                            // Kill running command (only if still running)
-                            if status == ExecutionStatus::Running
-                                && ui.button("❌ Kill Command").clicked()
-                            {
-                                self.handle_interrupt_specific_command(block_id.clone());
-                                menu_open = false;
-                            }
+        // Create context menu
+        let mut menu_open = true;
+        let window_response = egui::Window::new("Context Menu")
+            .order(egui::Order::Foreground)
+            .fixed_pos(menu_pos)
+            .resizable(false)
+            .collapsible(false)
+            .title_bar(false)
+            .show(ctx, |ui| {
+                ui.set_min_width(150.0);
 
-                            ui.separator();
-
-                            // Copy command
-                            if ui.button("📋 Copy Command").clicked() {
-                                if let Ok(mut clipboard) = Clipboard::new() {
-                                    let _ = clipboard.set_text(&command);
-                                }
-                                menu_open = false;
-                            }
-
-                            // Copy output
-                            if ui.button("📄 Copy Output").clicked() {
-                                let output_text = output_lines.join("\n");
-                                if let Ok(mut clipboard) = Clipboard::new() {
-                                    let _ = clipboard.set_text(&output_text);
-                                }
-                                menu_open = false;
-                            }
-
-                            // Copy both
-                            if ui.button("📋📄 Copy Both").clicked() {
-                                let output_text = output_lines.join("\n");
-                                let both_text = format!("{}\n{}", command, output_text);
-                                if let Ok(mut clipboard) = Clipboard::new() {
-                                    let _ = clipboard.set_text(&both_text);
-                                }
-                                menu_open = false;
-                            }
-                        });
-
-                    // Close menu if clicked outside or if an action was taken
-                    if !menu_open {
-                        self.command_blocks
-                            .interaction_state_mut()
-                            .context_menu_block = None;
-                        self.command_blocks.interaction_state_mut().context_menu_pos = None;
+                if ui
+                    .add_enabled(
+                        self.can_submit_command(),
+                        egui::Button::new("Rerun Command"),
+                    )
+                    .clicked()
+                {
+                    match executor::block_on(self.handle_command_input(command.clone())) {
+                        Ok(()) => self.pane.input_prompt.add_to_history(command.clone()),
+                        Err(error) => self.set_status_message(Some(error.to_string())),
                     }
-
-                    // Close menu on any click outside
-                    if ctx.input(|i| i.pointer.any_click()) {
-                        if let Some(mouse_pos) = ctx.input(|i| i.pointer.hover_pos()) {
-                            // Use a generous rect that covers the menu including padding/shadow.
-                            // The menu has 5-6 buttons with separators; 220x250 is a safe upper bound.
-                            let menu_rect =
-                                egui::Rect::from_min_size(menu_pos, egui::vec2(220.0, 250.0));
-                            if !menu_rect.contains(mouse_pos) {
-                                self.command_blocks
-                                    .interaction_state_mut()
-                                    .context_menu_block = None;
-                                self.command_blocks.interaction_state_mut().context_menu_pos = None;
-                            }
-                        }
-                    }
+                    menu_open = false;
                 }
-            }
+
+                // Kill running command (only if still running)
+                if status == ExecutionStatus::Running && ui.button("Kill Command").clicked() {
+                    self.handle_interrupt_specific_command(block_id.clone());
+                    menu_open = false;
+                }
+
+                ui.separator();
+
+                // Copy command
+                if ui.button("Copy Command").clicked() {
+                    if let Ok(mut clipboard) = Clipboard::new() {
+                        let _ = clipboard.set_text(&command);
+                    }
+                    menu_open = false;
+                }
+
+                // Copy output
+                if ui.button("Copy Output").clicked() {
+                    let output_text = output_lines.join("\n");
+                    if let Ok(mut clipboard) = Clipboard::new() {
+                        let _ = clipboard.set_text(&output_text);
+                    }
+                    menu_open = false;
+                }
+
+                // Copy both
+                if ui.button("Copy Both").clicked() {
+                    let output_text = output_lines.join("\n");
+                    let both_text = format!("{}\n{}", command, output_text);
+                    if let Ok(mut clipboard) = Clipboard::new() {
+                        let _ = clipboard.set_text(&both_text);
+                    }
+                    menu_open = false;
+                }
+            });
+
+        let menu_rect = window_response
+            .as_ref()
+            .map(|response| response.response.rect)
+            .unwrap_or(egui::Rect::NOTHING);
+        let close = !menu_open
+            || (!just_opened
+                && (ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                    || (ctx.input(|i| i.pointer.any_click())
+                        && ctx
+                            .input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()))
+                            .is_some_and(|pos| !menu_rect.contains(pos)))));
+        if close {
+            self.command_blocks
+                .interaction_state_mut()
+                .context_menu_block = None;
+            self.command_blocks.interaction_state_mut().context_menu_pos = None;
         }
     }
 }
@@ -2219,45 +2194,43 @@ impl MosaicTermApp {
             .outer_margin(egui::Margin::ZERO);
 
         let frame_response = input_frame.show(ui, |ui| {
-            ui.horizontal(|ui| {
-                // Render prompt segments with Powerline arrow separators
+            ui.horizontal_top(|ui| {
+                // Lay out the prompt segments with the same font as the input
+                // and paint them later on the exact baseline used by the
+                // TextEdit. Rendering prompt labels in a centered horizontal
+                // row shifted them a few pixels below the typed text.
                 ui.spacing_mut().item_spacing.x = 0.0;
                 let font_size = self.runtime_config.config().ui.font_size as f32;
+                let font = egui::FontId::monospace(font_size);
                 let segments = self.pane.prompt_segments.clone();
                 let bg_color = self.ui_colors.background;
-                for (i, seg) in segments.iter().enumerate() {
-                    if let Some(seg_bg) = seg.bg {
-                        let mut text = egui::RichText::new(&seg.text)
-                            .font(egui::FontId::monospace(font_size))
-                            .color(seg.fg)
-                            .background_color(seg_bg);
-                        if seg.bold {
-                            text = text.strong();
-                        }
-                        ui.label(text);
 
-                        // Draw Powerline arrow separator between segments
+                let mut prompt_pieces: Vec<(
+                    std::sync::Arc<egui::text::Galley>,
+                    Option<egui::Color32>,
+                )> = Vec::new();
+                for (i, seg) in segments.iter().enumerate() {
+                    let galley =
+                        ui.painter()
+                            .layout_no_wrap(seg.text.clone(), font.clone(), seg.fg);
+                    prompt_pieces.push((galley, seg.bg));
+
+                    // Draw Powerline arrow separator between segments
+                    if let Some(seg_bg) = seg.bg {
                         if let Some(sep) = seg.separator {
                             let next_bg =
                                 segments.get(i + 1).and_then(|s| s.bg).unwrap_or(bg_color);
-                            let sep_text = egui::RichText::new(sep.to_string())
-                                .font(egui::FontId::monospace(font_size))
-                                .color(seg_bg)
-                                .background_color(next_bg);
-                            ui.label(sep_text);
+                            let sep_galley =
+                                ui.painter()
+                                    .layout_no_wrap(sep.to_string(), font.clone(), seg_bg);
+                            prompt_pieces.push((sep_galley, Some(next_bg)));
                         }
-                    } else {
-                        // Non-background segment: paint text directly via painter
-                        // to guarantee color isn't overridden by widget styling.
-                        let font = egui::FontId::monospace(font_size);
-                        let galley =
-                            ui.painter()
-                                .layout_no_wrap(seg.text.clone(), font.clone(), seg.fg);
-                        let (rect, _response) =
-                            ui.allocate_exact_size(galley.size(), egui::Sense::hover());
-                        ui.painter().galley(rect.min, galley, egui::Color32::WHITE);
                     }
                 }
+
+                let prompt_width: f32 = prompt_pieces.iter().map(|(g, _)| g.size().x).sum();
+                let (prompt_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(prompt_width, 1.0), egui::Sense::hover());
                 ui.spacing_mut().item_spacing.x = 4.0;
 
                 let old_input = self.pane.input_prompt.current_input().to_string();
@@ -2270,7 +2243,7 @@ impl MosaicTermApp {
                 let right_pressed = ui.input(|i| i.key_pressed(egui::Key::ArrowRight));
 
                 // Render the TextEdit with no visible frame/border
-                let input_response = ui
+                let input_output = ui
                     .scope(|ui| {
                         let bg = self.ui_colors.background;
                         let vis = ui.visuals_mut();
@@ -2285,38 +2258,60 @@ impl MosaicTermApp {
                         vis.widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
                         vis.selection.stroke = egui::Stroke::NONE;
 
-                        ui.add(
-                            egui::TextEdit::singleline(&mut current_input)
-                                .font(egui::FontId::monospace(font_size))
-                                .desired_width(f32::INFINITY)
-                                .frame(egui::Frame::NONE)
-                                .margin(egui::Vec2::new(2.0, 3.0))
-                                .lock_focus(true),
-                        )
+                        egui::TextEdit::singleline(&mut current_input)
+                            .font(font.clone())
+                            .text_color_opt(Some(self.ui_colors.input.text))
+                            .desired_width(f32::INFINITY)
+                            .frame(egui::Frame::NONE)
+                            .margin(egui::Vec2::new(2.0, 3.0))
+                            .lock_focus(true)
+                            .show(ui)
                     })
                     .inner;
+                let input_response = input_output.response.response.clone();
 
                 // Store input rect for positioning completion popup
                 let input_rect = input_response.rect;
 
+                // Paint prompt pieces at the same top/baseline as the input
+                // galley so prompt info and typed text line up exactly.
+                let mut prompt_x = prompt_rect.left();
+                let prompt_y = input_output.galley_pos.y;
+                for (galley, bg) in &prompt_pieces {
+                    let size = galley.size();
+                    let piece_rect =
+                        egui::Rect::from_min_size(egui::pos2(prompt_x, prompt_y), size);
+                    if let Some(bg) = bg {
+                        ui.painter()
+                            .rect_filled(piece_rect, egui::CornerRadius::ZERO, *bg);
+                    }
+                    ui.painter()
+                        .galley(piece_rect.min, galley.clone(), egui::Color32::WHITE);
+                    prompt_x += size.x;
+                }
+
                 // Render ghost completion text (dimmed, after the current input)
+                // using the same font and baseline as the input text.
                 if let Some(ghost) = &self.ghost_completion {
                     if ghost.len() > current_input.len() {
                         let ghost_suffix = &ghost[current_input.len()..];
-                        let mono_font = egui::FontId::monospace(13.0);
-                        let input_text_width = ui.fonts_mut(|fonts| {
-                            fonts.glyph_width(&mono_font, 'M') * current_input.len() as f32
-                        });
+                        let end_cursor = input_output
+                            .galley
+                            .pos_from_cursor(egui::text::CCursor::end_of_str(&current_input));
                         let ghost_pos = egui::pos2(
-                            input_rect.left() + 2.0 + input_text_width,
-                            input_rect.top() + 3.0,
+                            input_output.galley_pos.x + end_cursor.min.x,
+                            input_output.galley_pos.y,
                         );
-                        ui.painter().text(
+                        let ghost_color = egui::Color32::from_rgb(95, 100, 120);
+                        let ghost_galley = ui.painter().layout_no_wrap(
+                            ghost_suffix.to_string(),
+                            font.clone(),
+                            ghost_color,
+                        );
+                        ui.painter().with_clip_rect(input_rect.expand(2.0)).galley(
                             ghost_pos,
-                            egui::Align2::LEFT_TOP,
-                            ghost_suffix,
-                            mono_font,
-                            egui::Color32::from_rgb(80, 85, 100),
+                            ghost_galley,
+                            ghost_color,
                         );
                     }
                 }
@@ -2983,6 +2978,15 @@ impl MosaicTermApp {
                 });
             });
 
+            // If the user scrolls up while a command is running, stop
+            // following the bottom so they can read history undisturbed.
+            if active
+                && self.scroll_history_to_bottom
+                && ui.input(|i| i.smooth_scroll_delta.y > 0.0)
+            {
+                self.scroll_history_to_bottom = false;
+            }
+
             // Scrollable command history - commands from newest to oldest (bottom to top)
             egui::ScrollArea::vertical()
                 .auto_shrink([false; 2])
@@ -3006,6 +3010,17 @@ impl MosaicTermApp {
                                     .context_menu_block = Some(block_id);
                                 self.command_blocks.interaction_state_mut().context_menu_pos =
                                     Some(pos);
+                                self.context_menu_just_opened = true;
+                            }
+                        }
+
+                        if active && self.scroll_history_to_bottom {
+                            ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                            // Keep following while the command is running so
+                            // growing output stays in view; release once the
+                            // completed block has been scrolled into view.
+                            if self.pane.pending_block.is_none() {
+                                self.scroll_history_to_bottom = false;
                             }
                         }
 
@@ -3157,9 +3172,16 @@ impl MosaicTermApp {
             });
         });
 
+        // Use the whole block rect for hover/context-menu hit testing.
+        // `frame_response.response.hovered()` is false while the pointer is
+        // over the interactive output TextEdit, which made right-clicking
+        // output do nothing.
+        let block_rect = frame_response.response.rect;
+        let is_hovered = ui.rect_contains_pointer(block_rect);
+
         // Hover effect: fill the pre-reserved shape slot so the background draws BEHIND text
-        if frame_response.response.hovered() {
-            let rect = frame_response.response.rect;
+        if is_hovered {
+            let rect = block_rect;
 
             let hover_bg = egui::Color32::from_rgb(
                 colors.background.r().saturating_add(14),
@@ -3199,8 +3221,9 @@ impl MosaicTermApp {
             );
         }
 
-        // Check if mouse is over this block and right-click was pressed
-        if frame_response.response.hovered() && ui.input(|i| i.pointer.secondary_clicked()) {
+        // Right-click anywhere on the block (including the output area) opens
+        // the context menu.
+        if is_hovered && ui.input(|i| i.pointer.secondary_clicked()) {
             if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
                 return Some((block.id.clone(), pos));
             }
@@ -3395,6 +3418,18 @@ impl MosaicTermApp {
             self.pane.tui_overlay.add_raw_output(&data);
             if completed {
                 self.pane.tui_overlay.mark_exited();
+                // Preserve whatever was drawn on screen (for example the error
+                // from a TUI command that isn't installed, or the final frame
+                // of a short-lived fullscreen app).
+                let screen = self.pane.tui_overlay.screen_text();
+                self.remove_live_partial_line();
+                if !screen.is_empty() {
+                    let lines = screen
+                        .lines()
+                        .map(|line| mosaicterm::models::OutputLine::new(line.to_string()))
+                        .collect();
+                    self.append_output_lines(lines);
+                }
             } else if !self.integrated_shell_ready() {
                 if data.windows(8).any(|window| window == b"\x1b[?1049h")
                     || data.windows(6).any(|window| window == b"\x1b[?47h")
@@ -3459,6 +3494,7 @@ impl MosaicTermApp {
                 terminal.clear_pending_output();
                 saw_prompt = true;
             }
+            self.remove_live_partial_line();
             self.append_output_lines(lines);
 
             if remote_closed {
@@ -3474,6 +3510,21 @@ impl MosaicTermApp {
                 let exit_code = self.fallback_exit_code();
                 self.finish_pending_block(exit_code, false);
                 self.sync_shell_state();
+            }
+
+            // Show output that hasn't been terminated by a newline yet while
+            // the command is still running (progress meters, interactive
+            // prompts, slow printers, etc.).
+            if !completed && !self.pane.ssh_session_active && self.pane.pending_block.is_some() {
+                let partial = self
+                    .pane
+                    .terminal
+                    .as_ref()
+                    .and_then(|terminal| terminal.peek_partial_line())
+                    .map(str::to_owned);
+                if let Some(partial) = partial {
+                    self.append_live_partial_line(partial);
+                }
             }
         }
 
@@ -3513,8 +3564,48 @@ impl MosaicTermApp {
     fn flush_pane_output(&mut self) {
         if let Some(terminal) = self.pane.terminal.as_mut() {
             let lines = terminal.flush_output();
+            self.remove_live_partial_line();
             self.append_output_lines(lines);
         }
+    }
+
+    /// Remove the temporary live partial output line from the pending block.
+    fn remove_live_partial_line(&mut self) {
+        let Some(partial) = self.pane.live_partial_line.take() else {
+            return;
+        };
+        let Some(pending) = self.pane.pending_block.as_deref() else {
+            return;
+        };
+        if let Some(block) = self
+            .state_manager
+            .command_history_mut()
+            .and_then(|history| history.iter_mut().rev().find(|block| block.id == pending))
+        {
+            if block.output.last().is_some_and(|line| line.text == partial) {
+                block.output.pop();
+                let stats = self.state_manager.statistics_mut();
+                stats.total_output_lines = stats.total_output_lines.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Append (or replace) the currently displayed partial output line.
+    fn append_live_partial_line(&mut self, mut text: String) {
+        let Some(pending) = self.pane.pending_block.clone() else {
+            return;
+        };
+        truncate_output_line(&mut text);
+        let Some(block) = self
+            .state_manager
+            .command_history_mut()
+            .and_then(|history| history.iter_mut().rev().find(|block| block.id == pending))
+        else {
+            return;
+        };
+        block.add_output_line(mosaicterm::models::OutputLine::new(text.clone()));
+        self.state_manager.statistics_mut().total_output_lines += 1;
+        self.pane.live_partial_line = Some(text);
     }
 
     fn append_output_lines(&mut self, mut lines: Vec<mosaicterm::models::OutputLine>) {
@@ -3590,6 +3681,7 @@ impl MosaicTermApp {
         self.state_manager.clear_last_command_time();
         self.pane.expect_command_echo = false;
         self.pane.shell_had_children = false;
+        self.pane.live_partial_line = None;
         let interrupted = std::mem::take(&mut self.pane.interrupted);
         self.set_status_message(None);
 
@@ -3777,6 +3869,72 @@ mod tests {
                     && !BANNER.iter().any(|banner| text.starts_with(banner))
             })
             .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_output_is_visible_while_command_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = MosaicTermApp::new();
+        app.history_manager =
+            mosaicterm::history::HistoryManager::with_path(dir.path().join("history")).unwrap();
+        let config = &mut app.runtime_config.config_mut().terminal;
+        config.shell_path = PathBuf::from("bash");
+        config.shell_args = vec!["--noprofile".into(), "--noediting".into()];
+        app.request_shell(dir.path().to_path_buf());
+        poll_until(&mut app, |app| {
+            app.can_submit_command() && app.integrated_shell_ready()
+        });
+
+        let command = "printf 'partial'; sleep 0.5";
+        executor::block_on(app.handle_command_input(command.into())).unwrap();
+        poll_until(&mut app, |app| {
+            app.state_manager
+                .get_command_history()
+                .last()
+                .is_some_and(|block| block.output.iter().any(|line| line.text == "partial"))
+        });
+        assert!(
+            app.pane.pending_block.is_some(),
+            "partial output should be visible before the command completes"
+        );
+
+        poll_until(&mut app, |app| app.pane.pending_block.is_none());
+        let block = app.state_manager.get_command_history().last().unwrap();
+        assert_eq!(command_output(&block.output, command), ["partial"]);
+        executor::block_on(app.pane.terminal.take().unwrap().close());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_tui_command_keeps_error_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = MosaicTermApp::new();
+        app.history_manager =
+            mosaicterm::history::HistoryManager::with_path(dir.path().join("history")).unwrap();
+        {
+            let config = &mut app.runtime_config.config_mut().terminal;
+            config.shell_path = PathBuf::from("bash");
+            config.shell_args = vec!["--noprofile".into(), "--noediting".into()];
+        }
+        app.runtime_config
+            .config_mut()
+            .tui_apps
+            .fullscreen_commands
+            .push("mosaicterm_missing_tui".into());
+        app.request_shell(dir.path().to_path_buf());
+        poll_until(&mut app, |app| {
+            app.can_submit_command() && app.integrated_shell_ready()
+        });
+
+        run_command(&mut app, "mosaicterm_missing_tui");
+        let block = app.state_manager.get_command_history().last().unwrap();
+        assert_eq!(block.status, ExecutionStatus::Failed);
+        assert!(
+            !block.output.is_empty(),
+            "error output from a failed TUI command should be preserved"
+        );
+        executor::block_on(app.pane.terminal.take().unwrap().close());
     }
 
     #[cfg(unix)]
