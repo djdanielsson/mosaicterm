@@ -3962,6 +3962,8 @@ impl MosaicTermApp {
                         let prompt = prompt.trim();
                         let alnum_count = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
                         trimmed == prompt
+                            // Any part of a multi-line prompt (context, path, glyph).
+                            || prompt.split_whitespace().any(|part| part == trimmed)
                             // Multi-line prompt context line (e.g. user@host:~/dir).
                             || (prompt.starts_with(trimmed)
                                 && trimmed.contains('@')

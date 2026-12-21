@@ -155,24 +155,48 @@ impl MosaicTermApp {
                 continue;
             }
 
-            let mut prompt = (*trimmed).to_string();
-            // Two-line prompts (Starship/Powerlevel10k/etc.) often put the
-            // user@host:path context on the previous line and only a glyph on
-            // the final line. Keep that context when it is clearly present.
-            if trimmed.chars().filter(|c| c.is_alphanumeric()).count() <= 2 {
-                if let Some(context) = lines
+            // Two-line prompts (Agnoster, Powerlevel10k, Starship, etc.) often
+            // put user@host on the first line and the path/glyph on the final
+            // line. Walk back a few lines to keep that context when the final
+            // line is clearly a continuation.
+            let alnum_count = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
+            let is_continuation = !trimmed.contains('@')
+                && (alnum_count <= 2
+                    || trimmed.starts_with('~')
+                    || trimmed.starts_with('/')
+                    || trimmed.contains("git:(")
+                    || trimmed.starts_with(['❯', '➜', '›', '»', 'λ'])
+                    || trimmed.ends_with(['❯', '➜', '›', '»', 'λ']));
+            let context_start = if is_continuation {
+                lines
                     .iter()
+                    .enumerate()
                     .skip(index + 1)
-                    .find(|line| line.contains('@') && line.len() <= 200)
-                {
-                    prompt = format!("{} {}", context, trimmed);
-                }
-            }
+                    .take(3)
+                    .find(|(_, line)| line.contains('@'))
+                    .map(|(context_index, _)| context_index)
+                    .unwrap_or(index)
+            } else {
+                index
+            };
 
+            let mut prompt = (index..=context_start)
+                .rev()
+                .map(|line_index| lines[line_index])
+                .collect::<Vec<_>>()
+                .join(" ");
             if !prompt.ends_with(' ') {
                 prompt.push(' ');
             }
             return Some(prompt);
+        }
+
+        // Some configured prompts (e.g. `user@host:path`) do not end with a
+        // traditional prompt glyph. Accept a trailing user@host:path line.
+        if let Some(last) = lines.first() {
+            if last.contains('@') && last.contains(':') && last.len() <= 160 {
+                return Some(format!("{last} "));
+            }
         }
 
         None
@@ -358,8 +382,20 @@ mod tests {
             Some("user@container:~/app ❯ ".to_string())
         );
         assert_eq!(
+            MosaicTermApp::detect_remote_prompt_static("user@container\n~/app ❯ "),
+            Some("user@container ~/app ❯ ".to_string())
+        );
+        assert_eq!(
+            MosaicTermApp::detect_remote_prompt_static("user@container\n~/app\n❯ "),
+            Some("user@container ~/app ❯ ".to_string())
+        );
+        assert_eq!(
             MosaicTermApp::detect_remote_prompt_static("warning\rroot@container:/# "),
             Some("root@container:/# ".to_string())
+        );
+        assert_eq!(
+            MosaicTermApp::detect_remote_prompt_static("user@container:~/app"),
+            Some("user@container:~/app ".to_string())
         );
     }
 
