@@ -3956,12 +3956,22 @@ impl MosaicTermApp {
                 .unwrap_or_default();
             let mut saw_prompt = false;
             let is_prompt = |text: &str| {
-                remote_prompt
-                    .as_ref()
-                    .is_some_and(|prompt| text.trim() == prompt.trim())
-                    || fallback && terminal.is_shell_prompt(text)
+                let trimmed = text.trim();
+                let remote_match = !trimmed.is_empty()
+                    && remote_prompt.as_ref().is_some_and(|prompt| {
+                        let prompt = prompt.trim();
+                        let alnum_count = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
+                        trimmed == prompt
+                            // Multi-line prompt context line (e.g. user@host:~/dir).
+                            || (prompt.starts_with(trimmed)
+                                && trimmed.contains('@')
+                                && (trimmed.contains(':') || trimmed.contains('/')))
+                            // Final prompt glyph/line (e.g. ❯ or $).
+                            || (prompt.ends_with(trimmed) && alnum_count <= 2)
+                    });
+                remote_match || fallback && terminal.is_shell_prompt(text)
             };
-            if lines.last().is_some_and(|line| is_prompt(&line.text)) {
+            while lines.last().is_some_and(|line| is_prompt(&line.text)) {
                 lines.pop();
                 saw_prompt = true;
             }

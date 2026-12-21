@@ -11,7 +11,7 @@
 //! | Ctrl+L | Clear screen | Always |
 //! | Ctrl+R | Toggle history search | Always |
 //! | Ctrl+Q | Quit application | No focus |
-//! | Ctrl+D | Send EOF | No focus |
+//! | Ctrl+D | Send EOF | Always |
 //! | Page Up | Scroll up | Always |
 //! | Page Down | Scroll down | Always |
 //! | Ctrl+Home | Scroll to top | Always |
@@ -26,7 +26,8 @@
 //! work regardless of focus state because they are critical operations.
 
 use eframe::egui;
-use tracing::info;
+use futures::executor;
+use tracing::{info, warn};
 
 use super::{AsyncRequest, MosaicTermApp};
 
@@ -44,6 +45,18 @@ impl MosaicTermApp {
         // Ctrl+L works ALWAYS, even when input is focused - clears screen
         if ctx.input(|i| i.key_pressed(egui::Key::L) && i.modifiers.ctrl) {
             self.handle_clear_screen();
+            ctx.input_mut(|i| i.events.clear());
+        }
+
+        // Ctrl+D sends EOF to the running shell/session even while the input is focused.
+        if ctx.input(|i| {
+            i.key_pressed(egui::Key::D)
+                && i.modifiers.ctrl
+                && !i.modifiers.shift
+                && !i.modifiers.alt
+        }) && self.pane.input_prompt.current_input().is_empty()
+        {
+            self.handle_exit();
             ctx.input_mut(|i| i.events.clear());
         }
 
@@ -69,11 +82,6 @@ impl MosaicTermApp {
         if ctx.memory(|mem| mem.focused().is_none()) {
             // Application shortcuts
             if ctx.input(|i| i.key_pressed(egui::Key::Q) && i.modifiers.ctrl) {
-                self.handle_exit();
-            }
-
-            if ctx.input(|i| i.key_pressed(egui::Key::D) && i.modifiers.ctrl) {
-                // Ctrl+D to exit (EOF)
                 self.handle_exit();
             }
         }
@@ -185,12 +193,20 @@ impl MosaicTermApp {
 
     /// Handle exit (Ctrl+D)
     pub(super) fn handle_exit(&mut self) {
-        // Send EOF to shell (Ctrl+D)
-        if let Some(_terminal) = &mut self.pane.terminal {
-            std::mem::drop(_terminal.process_input("\x04")); // EOF character
+        // Send EOF to the shell/session currently attached to the PTY.
+        let Some(handle) = self
+            .pane
+            .terminal
+            .as_ref()
+            .and_then(|terminal| terminal.pty_handle())
+            .cloned()
+        else {
+            return;
+        };
+        match executor::block_on(self.pty_manager.send_input(&handle, &[4])) {
+            Ok(()) => info!("Exit requested (Ctrl+D)"),
+            Err(error) => warn!("Failed to send EOF (Ctrl+D): {error}"),
         }
-        info!("Exit requested (Ctrl+D)");
-        self.set_status_message(Some("EOF sent".to_string()));
     }
 
     /// Handle scroll up (Page Up)

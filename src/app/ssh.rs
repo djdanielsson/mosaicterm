@@ -131,13 +131,15 @@ impl MosaicTermApp {
         // Strip ANSI/OSC control sequences first.
         let cleaned = Self::strip_ansi_codes_static(output);
 
-        // Look for common prompt patterns at the end of lines.
-        for line in cleaned.lines().rev() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
+        // Look for common prompt patterns from the end of the output. Split on
+        // carriage returns too, since programs and some prompts redraw lines.
+        let lines: Vec<&str> = cleaned
+            .rsplit(['\n', '\r'])
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
 
+        for (index, trimmed) in lines.iter().enumerate() {
             // Common patterns: user@host:path$, [user@host path]#, container:/#,
             // bash-5.2$, and modern arrow/chevron prompts.
             let ends_like_prompt = [
@@ -149,14 +151,28 @@ impl MosaicTermApp {
             let is_prompt = ends_like_prompt
                 && (trimmed.contains('@') || trimmed.contains(':') || trimmed.len() < 50);
 
-            if is_prompt {
-                let prompt = if trimmed.ends_with(' ') {
-                    trimmed.to_string()
-                } else {
-                    format!("{} ", trimmed)
-                };
-                return Some(prompt);
+            if !is_prompt {
+                continue;
             }
+
+            let mut prompt = (*trimmed).to_string();
+            // Two-line prompts (Starship/Powerlevel10k/etc.) often put the
+            // user@host:path context on the previous line and only a glyph on
+            // the final line. Keep that context when it is clearly present.
+            if trimmed.chars().filter(|c| c.is_alphanumeric()).count() <= 2 {
+                if let Some(context) = lines
+                    .iter()
+                    .skip(index + 1)
+                    .find(|line| line.contains('@') && line.len() <= 200)
+                {
+                    prompt = format!("{} {}", context, trimmed);
+                }
+            }
+
+            if !prompt.ends_with(' ') {
+                prompt.push(' ');
+            }
+            return Some(prompt);
         }
 
         None
@@ -330,6 +346,19 @@ mod tests {
         let output = "\x1b]0;title\x07\x1b[32mroot@container\x1b[0m:/# ";
         assert_eq!(
             MosaicTermApp::detect_remote_prompt_static(output),
+            Some("root@container:/# ".to_string())
+        );
+    }
+
+    #[test]
+    fn test_detect_remote_prompt_handles_two_line_prompts_and_carriage_returns() {
+        let output = "user@container:~/app\r\n❯ ";
+        assert_eq!(
+            MosaicTermApp::detect_remote_prompt_static(output),
+            Some("user@container:~/app ❯ ".to_string())
+        );
+        assert_eq!(
+            MosaicTermApp::detect_remote_prompt_static("warning\rroot@container:/# "),
             Some("root@container:/# ".to_string())
         );
     }
