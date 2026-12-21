@@ -39,3 +39,5 @@ Requires Rust 1.95+.
 ## Source
 
 [github.com/djdanielsson/mosaicterm](https://github.com/djdanielsson/mosaicterm)
+
+This site is rebuilt from the `docs/` directory by GitHub Actions on each release.

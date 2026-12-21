@@ -61,7 +61,8 @@ font_size = 12
 # Maximum lines kept in scrollback history
 scrollback_lines = 100000
 
-# Built-in theme preset: "default-dark" | "default-light" | "high-contrast"
+# Built-in theme preset name tracked by ThemeManager: "default-dark" | "default-light" | "high-contrast"
+# Active UI colors come from the [ui.theme] overrides below (defaults match default-dark).
 theme_name = "default-dark"
 
 # Enable smooth scrolling
