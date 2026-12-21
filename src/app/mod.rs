@@ -2418,7 +2418,8 @@ impl MosaicTermApp {
                         vis.widgets.active.bg_stroke = egui::Stroke::NONE;
                         vis.widgets.hovered.bg_stroke = egui::Stroke::NONE;
                         vis.widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
-                        vis.selection.stroke = egui::Stroke::NONE;
+                        // Keep the same selection colors as output blocks so
+                        // selected prompt text stays readable.
 
                         egui::TextEdit::singleline(&mut current_input)
                             .font(font.clone())
