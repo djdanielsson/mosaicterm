@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+    <url>
+         <loc>https://djdanielsson.github.io/mosaicterm/</loc>
+         <lastmod>2026-12-21</lastmod>
+    </url>
+    <url>
+         <loc>https://djdanielsson.github.io/mosaicterm/ARCHITECTURE/</loc>
+         <lastmod>2026-12-21</lastmod>
+    </url>
+    <url>
+         <loc>https://djdanielsson.github.io/mosaicterm/CONFIGURATION/</loc>
+         <lastmod>2026-12-21</lastmod>
+    </url>
+    <url>
+         <loc>https://djdanielsson.github.io/mosaicterm/CUSTOM_PROMPT/</loc>
+         <lastmod>2026-12-21</lastmod>
+    </url>
+    <url>
+         <loc>https://djdanielsson.github.io/mosaicterm/QUICKSTART/</loc>
+         <lastmod>2026-12-21</lastmod>
+    </url>
+    <url>
+         <loc>https://djdanielsson.github.io/mosaicterm/ROADMAP/</loc>
+         <lastmod>2026-12-21</lastmod>
+    </url>
+    <url>
+         <loc>https://djdanielsson.github.io/mosaicterm/TERMINAL_BACKENDS/</loc>
+         <lastmod>2026-12-21</lastmod>
+    </url>
+    <url>
+         <loc>https://djdanielsson.github.io/mosaicterm/THEMING/</loc>
+         <lastmod>2026-12-21</lastmod>
+    </url>
+</urlset>
