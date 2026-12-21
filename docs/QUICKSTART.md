@@ -45,6 +45,8 @@ cargo run --release
 
 ## First Launch
 
+![MosaicTerm main window](assets/screenshots/main.png)
+
 MosaicTerm starts your default shell automatically. The interface has two areas:
 
 - **Top**: Scrollable command history -- each command and its output is a separate "block"

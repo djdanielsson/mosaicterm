@@ -6,7 +6,7 @@
 
 A modern terminal emulator that groups commands and their outputs into discrete, scrollable blocks. Built in Rust with [egui](https://github.com/emilk/egui).
 
-![MosaicTerm](docs/assets/icon.png)
+![MosaicTerm](docs/assets/screenshots/main.png)
 
 ## Why MosaicTerm?
 

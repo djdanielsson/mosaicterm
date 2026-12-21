@@ -1,6 +1,6 @@
 # MosaicTerm
 
-![MosaicTerm](assets/icon.png)
+![MosaicTerm](assets/screenshots/main.png)
 
 A modern terminal emulator that groups commands and their outputs into discrete, scrollable blocks. Built in Rust with [egui](https://github.com/emilk/egui).
 
@@ -35,6 +35,24 @@ Requires Rust 1.95+.
 - [Terminal Backends](TERMINAL_BACKENDS.md) -- tmux persistence, libghostty-vt, and Rex prototype notes
 - [Architecture](ARCHITECTURE.md) -- how MosaicTerm works internally
 - [Roadmap](ROADMAP.md) -- release history and planned features
+
+## Screenshots
+
+### Block history and pinned prompt
+
+![Main terminal view with command blocks and pinned prompt](assets/screenshots/main.png)
+
+### Block context menu
+
+![Right-click context menu on a command block](assets/screenshots/context-menu.png)
+
+### History search
+
+![Ctrl+R history search popup](assets/screenshots/history-search.png)
+
+### Fullscreen TUI overlay
+
+![Top running in the fullscreen TUI overlay](assets/screenshots/tui-overlay.png)
 
 ## Source
 
