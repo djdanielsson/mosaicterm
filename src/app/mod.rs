@@ -994,9 +994,12 @@ impl MosaicTermApp {
             warn!("Failed to add command to history: {error}");
         }
 
-        if !self.pane.ssh_session_active && self.is_ssh_command(&command) {
-            mosaicterm::security_audit::log_ssh_connection(&self.extract_ssh_host(&command));
+        if !self.pane.ssh_session_active && self.is_remote_session_command(&command) {
+            if self.is_ssh_command(&command) {
+                mosaicterm::security_audit::log_ssh_connection(&self.extract_ssh_host(&command));
+            }
             self.pane.ssh_session_command = Some(command.clone());
+            self.pane.ssh_prompt_buffer.clear();
         }
 
         self.pane.pending_block = Some(command_block.id.clone());
@@ -3923,7 +3926,9 @@ impl MosaicTermApp {
             let remote_prompt = if completed || self.pane.ssh_session_command.is_none() {
                 None
             } else {
-                Self::detect_remote_prompt_static(&text)
+                // Detect from the accumulated buffer so prompts split across
+                // PTY reads (common with ssh and container exec) are still seen.
+                Self::detect_remote_prompt_static(&self.pane.ssh_prompt_buffer)
             };
             let remote_closed = self.pane.ssh_session_active
                 && (Self::detect_ssh_session_end_static(&text)

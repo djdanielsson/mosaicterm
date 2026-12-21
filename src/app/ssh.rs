@@ -12,7 +12,12 @@ impl MosaicTermApp {
     /// Check if a command is an SSH command
     pub(super) fn is_ssh_command(&self, command: &str) -> bool {
         let cmd_name = self.get_command_name(command);
-        cmd_name == "ssh"
+        cmd_name.rsplit('/').next() == Some("ssh")
+    }
+
+    /// Check if a command opens an interactive shell (SSH, container exec, su, etc.)
+    pub(super) fn is_remote_session_command(&self, command: &str) -> bool {
+        self.is_ssh_command(command) || super::commands::is_nested_shell_command(command)
     }
 
     /// Extract the host from an SSH command (e.g., "ssh user@host" -> "user@host")
@@ -120,34 +125,31 @@ impl MosaicTermApp {
         false
     }
 
-    /// Try to detect a shell prompt from SSH output (static version for borrow-safe use)
-    /// Returns the prompt string if found
+    /// Try to detect a shell prompt from SSH or nested-shell output.
+    /// Returns the prompt string if found.
     pub(super) fn detect_remote_prompt_static(output: &str) -> Option<String> {
-        // Strip ANSI codes first
+        // Strip ANSI/OSC control sequences first.
         let cleaned = Self::strip_ansi_codes_static(output);
 
-        // Look for common prompt patterns at the end of lines
-        // Prompts typically end with $ (bash), % (zsh), > (other), or #  (root)
+        // Look for common prompt patterns at the end of lines.
         for line in cleaned.lines().rev() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
 
-            // Check if this looks like a prompt
-            // Common patterns: user@host:path$ or [user@host path]$ or host:path$
-            let is_prompt = (trimmed.ends_with("$ ")
-                || trimmed.ends_with('$')
-                || trimmed.ends_with("% ")
-                || trimmed.ends_with('%')
-                || trimmed.ends_with("> ")
-                || trimmed.ends_with('>')
-                || trimmed.ends_with("# ")
-                || trimmed.ends_with('#'))
+            // Common patterns: user@host:path$, [user@host path]#, container:/#,
+            // bash-5.2$, and modern arrow/chevron prompts.
+            let ends_like_prompt = [
+                "$ ", "$", "% ", "%", "> ", ">", "# ", "#", "❯ ", "❯", "➜ ", "➜", "› ", "›", "» ",
+                "»", "λ ", "λ",
+            ]
+            .iter()
+            .any(|ending| trimmed.ends_with(ending));
+            let is_prompt = ends_like_prompt
                 && (trimmed.contains('@') || trimmed.contains(':') || trimmed.len() < 50);
 
             if is_prompt {
-                // Extract the prompt (add space if not present)
                 let prompt = if trimmed.ends_with(' ') {
                     trimmed.to_string()
                 } else {
@@ -160,26 +162,60 @@ impl MosaicTermApp {
         None
     }
 
-    /// Simple ANSI code stripping (static version for borrow-safe use)
+    /// Strip ANSI CSI/OSC and related terminal escape sequences.
     pub(super) fn strip_ansi_codes_static(text: &str) -> String {
         let mut result = String::with_capacity(text.len());
         let mut chars = text.chars().peekable();
 
         while let Some(ch) = chars.next() {
-            if ch == '\x1b' {
-                // Skip ANSI sequence
-                if chars.peek() == Some(&'[') {
+            if ch != '\x1b' {
+                result.push(ch);
+                continue;
+            }
+
+            match chars.peek().copied() {
+                Some('[') => {
+                    // CSI: ESC [ ... final byte 0x40..=0x7e
                     chars.next();
-                    // Skip until letter
-                    while let Some(&c) = chars.peek() {
-                        chars.next();
-                        if c.is_ascii_alphabetic() {
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
                             break;
                         }
                     }
                 }
-            } else {
-                result.push(ch);
+                Some(']') => {
+                    // OSC: ESC ] ... BEL or ST (ESC \)
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('P' | 'X' | '^' | '_') => {
+                    // DCS/APC/PM/SOS strings terminated by ST.
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('(' | ')' | '*' | '+' | '#' | '%') => {
+                    // Charset designation: ESC ( B, ESC ) 0, etc.
+                    chars.next();
+                    chars.next();
+                }
+                Some(_) => {
+                    // Two-character escape sequence.
+                    chars.next();
+                }
+                None => {}
             }
         }
 
@@ -271,6 +307,31 @@ mod tests {
         let output = "Just some regular output\nwithout any prompts";
         let prompt = MosaicTermApp::detect_remote_prompt_static(output);
         assert!(prompt.is_none());
+    }
+
+    #[test]
+    fn test_detect_remote_prompt_container_and_modern_prompts() {
+        assert_eq!(
+            MosaicTermApp::detect_remote_prompt_static("root@container:/# "),
+            Some("root@container:/# ".to_string())
+        );
+        assert_eq!(
+            MosaicTermApp::detect_remote_prompt_static("bash-5.2# "),
+            Some("bash-5.2# ".to_string())
+        );
+        assert_eq!(
+            MosaicTermApp::detect_remote_prompt_static("dev@box:~/app ❯ "),
+            Some("dev@box:~/app ❯ ".to_string())
+        );
+    }
+
+    #[test]
+    fn test_detect_remote_prompt_strips_osc_and_colors() {
+        let output = "\x1b]0;title\x07\x1b[32mroot@container\x1b[0m:/# ";
+        assert_eq!(
+            MosaicTermApp::detect_remote_prompt_static(output),
+            Some("root@container:/# ".to_string())
+        );
     }
 
     #[test]

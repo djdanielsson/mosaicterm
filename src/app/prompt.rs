@@ -106,7 +106,7 @@ pub fn build_prompt_segments(
                 separator: None,
             }];
         } else if let Some(cmd) = ssh_session_command {
-            let host = extract_ssh_host(cmd);
+            let host = extract_remote_label(cmd);
             return vec![PromptSegment {
                 text: format!("[{}] $ ", host),
                 fg: egui::Color32::from_rgb(180, 180, 200),
@@ -252,6 +252,72 @@ pub fn extract_ssh_host(ssh_command: &str) -> String {
     "remote".to_string()
 }
 
+/// Extract a short display label for a remote/nested shell command.
+pub fn extract_remote_label(command: &str) -> String {
+    let parts: Vec<&str> = command.split_whitespace().collect();
+    let Some(raw_program) = parts.first() else {
+        return "remote".to_string();
+    };
+    let program = raw_program.rsplit('/').next().unwrap_or(raw_program);
+    if program == "ssh" {
+        return extract_ssh_host(command);
+    }
+    if matches!(
+        program,
+        "podman" | "docker" | "nerdctl" | "kubectl" | "oc" | "ctr"
+    ) {
+        if let Some(subcommand_index) = parts
+            .iter()
+            .position(|part| matches!(*part, "exec" | "attach" | "run" | "start"))
+        {
+            let mut skip_next = false;
+            for part in parts.iter().skip(subcommand_index + 1) {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if *part == "--" {
+                    continue;
+                }
+                if part.starts_with('-') {
+                    if !part.contains('=')
+                        && matches!(
+                            *part,
+                            "-u" | "--user"
+                                | "-w"
+                                | "--workdir"
+                                | "-e"
+                                | "--env"
+                                | "-n"
+                                | "--namespace"
+                                | "--context"
+                                | "-c"
+                                | "--container"
+                                | "-p"
+                                | "--pod"
+                                | "--name"
+                                | "--selector"
+                        )
+                    {
+                        skip_next = true;
+                    }
+                    continue;
+                }
+                return (*part).to_string();
+            }
+        }
+        return program.to_string();
+    }
+    match program {
+        "su" | "sudo" | "doas" => "root".to_string(),
+        "toolbox" | "distrobox" | "machinectl" => parts
+            .get(1)
+            .map(|arg| format!("{} {}", program, arg))
+            .unwrap_or_else(|| program.to_string()),
+        _ => program.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,6 +347,22 @@ mod tests {
     #[test]
     fn test_extract_ssh_host_fallback() {
         assert_eq!(extract_ssh_host("ssh"), "remote");
+    }
+
+    #[test]
+    fn test_extract_remote_label_containers() {
+        assert_eq!(extract_remote_label("podman exec -it web bash"), "web");
+        assert_eq!(
+            extract_remote_label("podman exec -u root -it web /bin/sh"),
+            "web"
+        );
+        assert_eq!(
+            extract_remote_label("kubectl exec -it -n prod pod -- bash"),
+            "pod"
+        );
+        assert_eq!(extract_remote_label("docker run --rm -it alpine"), "alpine");
+        assert_eq!(extract_remote_label("podman ps"), "podman");
+        assert_eq!(extract_remote_label("sudo -i"), "root");
     }
 
     #[test]

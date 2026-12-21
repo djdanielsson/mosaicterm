@@ -44,7 +44,192 @@ pub fn is_cd_command(command: &str) -> bool {
     cmd_name == "cd" || cmd_name == "pushd" || cmd_name == "popd"
 }
 
-/// Check if a command is interactive (TUI-based) and may not work well in block mode
+/// Check if command is an interactive nested shell (container exec/run, su, sudo -i, etc.)
+///
+/// These commands keep the PTY occupied by another shell, so their prompt should
+/// replace the local prompt just like an SSH session.
+pub fn is_nested_shell_command(command: &str) -> bool {
+    let parts: Vec<&str> = command.split_whitespace().collect();
+    let Some(raw_program) = parts.first() else {
+        return false;
+    };
+    let program = raw_program.rsplit('/').next().unwrap_or(raw_program);
+    let args = &parts[1..];
+
+    match program {
+        "toolbox" | "distrobox" => args.first().is_some_and(|arg| *arg == "enter"),
+        "machinectl" => args.first().is_some_and(|arg| *arg == "shell"),
+        "su" => !args
+            .iter()
+            .any(|arg| *arg == "-c" || *arg == "--command" || arg.starts_with("--command=")),
+        "sudo" | "doas" => {
+            has_short_flag(args, 'i') || has_short_flag(args, 's') || has_shell_arg(args)
+        }
+        "podman" | "docker" | "nerdctl" | "kubectl" | "oc" | "ctr" | "podman-compose"
+        | "docker-compose" => {
+            let Some(subcommand_index) = args
+                .iter()
+                .position(|arg| matches!(*arg, "exec" | "attach" | "run" | "start"))
+            else {
+                return false;
+            };
+            let rest = &args[subcommand_index + 1..];
+            let positionals = container_positionals(rest);
+            // The first positional is the container/pod; the rest is the command.
+            let command = positionals.get(1..).unwrap_or(&[]);
+            if let Some(first) = command.first() {
+                is_shell_name(first)
+            } else {
+                has_interactive_tty(rest)
+            }
+        }
+        _ => false,
+    }
+}
+
+fn has_interactive_tty(args: &[&str]) -> bool {
+    let mut interactive = false;
+    let mut tty = false;
+    for arg in args {
+        if *arg == "--" {
+            break;
+        }
+        if *arg == "--interactive" {
+            interactive = true;
+        } else if *arg == "--tty" {
+            tty = true;
+        } else if arg.starts_with('-') && !arg.starts_with("--") {
+            for flag in arg[1..].chars() {
+                match flag {
+                    'i' => interactive = true,
+                    't' => tty = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    interactive && tty
+}
+
+fn has_short_flag(args: &[&str], wanted: char) -> bool {
+    args.iter().any(|arg| {
+        arg.starts_with('-')
+            && !arg.starts_with("--")
+            && arg.len() > 1
+            && arg[1..].chars().any(|flag| flag == wanted)
+    })
+}
+
+fn is_shell_name(arg: &str) -> bool {
+    const SHELLS: &[&str] = &[
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "ash",
+        "dash",
+        "ksh",
+        "csh",
+        "tcsh",
+        "busybox",
+        "nu",
+        "elvish",
+        "xonsh",
+        "pwsh",
+        "powershell",
+    ];
+    let name = arg.rsplit('/').next().unwrap_or(arg);
+    SHELLS.contains(&name)
+}
+
+fn has_shell_arg(args: &[&str]) -> bool {
+    args.iter().any(|arg| is_shell_name(arg))
+}
+
+fn option_takes_value(arg: &str) -> bool {
+    if arg.contains('=') {
+        return false;
+    }
+    matches!(
+        arg,
+        "-u" | "--user"
+            | "-w"
+            | "--workdir"
+            | "-e"
+            | "--env"
+            | "--env-file"
+            | "--detach-keys"
+            | "--preserve-fds"
+            | "--cap-add"
+            | "--cap-drop"
+            | "--security-opt"
+            | "--device"
+            | "--network"
+            | "--name"
+            | "--label"
+            | "-l"
+            | "--publish"
+            | "-p"
+            | "--volume"
+            | "-v"
+            | "-n"
+            | "--namespace"
+            | "--context"
+            | "--container"
+            | "-c"
+            | "--pod"
+            | "--selector"
+            | "--restart"
+            | "--entrypoint"
+            | "--mount"
+            | "--add-host"
+            | "--dns"
+            | "--dns-search"
+            | "--dns-option"
+            | "--ip"
+            | "--mac-address"
+            | "--hostname"
+            | "-h"
+            | "--pid"
+            | "--uts"
+            | "--ipc"
+            | "--userns"
+            | "--cgroupns"
+            | "--platform"
+            | "--arch"
+            | "--os"
+            | "--log-driver"
+            | "--log-opt"
+    )
+}
+
+fn container_positionals<'a>(args: &'a [&'a str]) -> Vec<&'a str> {
+    let mut positionals = Vec::new();
+    let mut skip_next = false;
+    let mut after_separator = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if !after_separator {
+            if *arg == "--" {
+                after_separator = true;
+                continue;
+            }
+            if arg.starts_with('-') {
+                if option_takes_value(arg) {
+                    skip_next = true;
+                }
+                continue;
+            }
+        }
+        positionals.push(*arg);
+    }
+    positionals
+}
+
+/// Check if a command is an interactive (TUI-based) and may not work well in block mode
 ///
 /// These are REPL-style programs that expect continuous input.
 /// Note: SSH is handled separately in the SSH module.
@@ -143,6 +328,43 @@ mod tests {
     fn test_is_cd_command_with_whitespace() {
         assert!(is_cd_command("  cd /home  "));
         assert!(is_cd_command("\tcd\t"));
+    }
+
+    #[test]
+    fn test_is_nested_shell_command_containers() {
+        assert!(is_nested_shell_command("podman exec -it web bash"));
+        assert!(is_nested_shell_command("podman exec -it web"));
+        assert!(is_nested_shell_command("docker exec -it web /bin/sh"));
+        assert!(is_nested_shell_command("podman exec web bash"));
+        assert!(is_nested_shell_command("kubectl exec -it pod -- bash"));
+        assert!(is_nested_shell_command(
+            "kubectl exec -it pod -- sh -c true"
+        ));
+        assert!(is_nested_shell_command("podman run --rm -it alpine sh"));
+        assert!(is_nested_shell_command("/usr/bin/docker exec -it web bash"));
+        assert!(is_nested_shell_command("podman exec -u root -it web bash"));
+    }
+
+    #[test]
+    fn test_is_nested_shell_command_not_containers() {
+        assert!(!is_nested_shell_command("podman exec web ls -la"));
+        assert!(!is_nested_shell_command("podman exec -it web ls -la"));
+        assert!(!is_nested_shell_command("podman ps"));
+        assert!(!is_nested_shell_command("docker run --rm alpine echo hi"));
+        assert!(!is_nested_shell_command("echo podman exec -it web bash"));
+    }
+
+    #[test]
+    fn test_is_nested_shell_command_local_shells() {
+        assert!(is_nested_shell_command("su"));
+        assert!(is_nested_shell_command("su - root"));
+        assert!(!is_nested_shell_command("su -c id"));
+        assert!(is_nested_shell_command("sudo -i"));
+        assert!(is_nested_shell_command("sudo -s"));
+        assert!(is_nested_shell_command("sudo bash"));
+        assert!(!is_nested_shell_command("sudo ls"));
+        assert!(is_nested_shell_command("toolbox enter"));
+        assert!(is_nested_shell_command("distrobox enter dev"));
     }
 
     // ---- is_interactive_command tests ----
