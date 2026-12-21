@@ -1,0 +1,57 @@
+site_name: MosaicTerm
+site_description: A modern block-based terminal emulator built in Rust with egui
+site_url: https://djdanielsson.github.io/mosaicterm/
+repo_url: https://github.com/djdanielsson/mosaicterm
+repo_name: djdanielsson/mosaicterm
+edit_uri: edit/main/docs/
+docs_dir: docs
+site_dir: site
+strict: true
+
+theme:
+  name: material
+  logo: assets/icon.png
+  favicon: assets/favicon.png
+  features:
+    - navigation.sections
+    - navigation.top
+    - search.highlight
+    - content.code.copy
+    - content.action.edit
+    - content.action.view
+  palette:
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: blue
+      accent: light blue
+      toggle:
+        icon: material/weather-night
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: blue
+      accent: light blue
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to dark mode
+
+nav:
+  - Home: index.md
+  - Quick Start: QUICKSTART.md
+  - Configuration: CONFIGURATION.md
+  - Custom Prompts: CUSTOM_PROMPT.md
+  - Theming: THEMING.md
+  - Terminal Backends: TERMINAL_BACKENDS.md
+  - Architecture: ARCHITECTURE.md
+  - Roadmap: ROADMAP.md
+
+markdown_extensions:
+  - admonition
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences

@@ -1,6 +1,6 @@
 # MosaicTerm Roadmap
 
-Current version: **0.4.1**
+Current version: **0.5.1**
 
 ---
 
@@ -55,18 +55,6 @@ The initial release establishing the core terminal emulator.
 - 50+ bug fixes across all modules
 - Comprehensive code review
 
-### v0.4.1 — Code Quality & Maintenance (Current)
-
-- **Code review fixes**: Three rounds of comprehensive code review addressing correctness, performance, and stability issues across 15+ source files
-- **Security hardening**: Improved input validation, safer error handling, and tighter security audit logging
-- **Configurable input history**: `max_history` now user-configurable via `InputConfig`
-- **Dependency updates**: `cocoa` 0.24 → 0.26, tokio and other crate bumps via Dependabot
-- **CI/CD improvements**: Added pre-commit hooks (formatting, linting, secret scanning via gitleaks), Dependabot for Cargo and pre-commit
-- **Documentation overhaul**: Rewrote and restructured all docs (README, Architecture, Configuration, Quick Start, Theming, Custom Prompts, Roadmap) for clarity and accuracy
-- **Doc linting**: Added markdownlint-cli2 to pre-commit for consistent documentation quality
-- **Removed stale specs**: Cleaned up obsolete specification and contract documents
-- **Bug fixes**: Addressed issues in PTY stream handling, ANSI text rendering, SSH overlay, completion provider, history management, and platform-specific path handling
-
 ### v0.4.0 — Features & Stability
 
 - **6 prompt styles**: Classic, Minimal, Powerline, Starship, OhMyZsh, Custom
@@ -80,13 +68,42 @@ The initial release establishing the core terminal emulator.
 - **Environment detection**: 20+ contexts (Python, Node, Rust, Go, Docker, K8s, AWS, etc.)
 - **Performance metrics panel**: Live frame time, FPS, memory stats
 - **TUI overlay improvements**: 800ms grace period, stable exit detection, alt screen tracking
-- **Tmux session persistence**: Optional tmux backend
 - **3 built-in themes**: Default Dark, Default Light, High Contrast
 - **5 ANSI color presets**: Monokai, Solarized Dark/Light, Dracula, Nord
 - **Clipboard support**: Copy from command blocks via context menu
 - **Mouse scrolling**: Scroll wheel and drag support in history
 - **Configurable TUI app list**: Add custom apps to fullscreen detection
-- **Config hot-reload**: File watcher implemented (not yet wired to live app)
+
+### v0.4.1 — Code Quality & Maintenance
+
+- Three rounds of code review fixes across correctness, performance, and stability
+- Security hardening and tighter audit logging
+- Dependency updates and Dependabot automation
+- Pre-commit hooks (fmt, clippy, secret scanning, markdownlint)
+- Documentation overhaul and stale spec cleanup
+
+### v0.5.0 — Terminal Integration
+
+- OSC 133 command-boundary and OSC 7 directory integration for Bash/Zsh
+- Accurate exit status and working-directory tracking through shell integration
+- OSC 7501 program activity reporting in the status bar
+- Split-pane PTY resize propagation
+- Nested-shell prompt switching for SSH and container exec/run sessions
+- `Alt+Enter` plain input for running programs
+
+### v0.5.1 — Persistence, Backends & Usability
+
+- Opt-in tmux session persistence for local and SSH shells
+- Restore split layouts, working directories, and bounded recent output
+- Sessions dialog with attach, list, end, and reconnect actions
+- Optional libghostty-vt fullscreen overlay engine
+- Rex backend evaluation probe and terminal backend notes
+- Redesigned block context menu with copy-selection support
+- Prompt area rendered as a focused block
+- History search arrow-key navigation with auto-scroll
+- Live partial output while commands are running
+- Improved prompt/ghost completion alignment, selection highlighting, and Escape-sequence handling
+- Fixes for tmux metadata parsing, Ctrl+D EOF handling, and nested prompt context
 
 ---
 
@@ -96,7 +113,6 @@ The initial release establishing the core terminal emulator.
 
 | Feature | Description | Complexity |
 |---------|-------------|------------|
-| **PTY resize propagation** | Forward window/pane resize to PTY so TUI apps (vim, htop) get correct dimensions. Infrastructure exists (`pending_resize` in TUI overlay, `resize()` in Terminal) but not wired end-to-end. | Medium |
 | **Config hot-reload (complete)** | `ConfigWatcher` is implemented but not started from the app. Wire it up so config changes apply without restart. | Low |
 | **Block collapse** | Allow collapsing command block output. The `expanded` flag exists on rendered blocks but no toggle is exposed. | Low |
 | **Draggable pane dividers** | Allow mouse-dragging to resize split panes. Currently fixed-width dividers. | Medium |
@@ -115,7 +131,6 @@ The initial release establishing the core terminal emulator.
 |---------|-------------|------------|
 | **Plugin system** | External plugins for custom commands, themes, and completion providers. | High |
 | **Workspace/project support** | Named workspaces with project-specific configurations and saved layouts. | High |
-| **Remote shell (SSH in PTY)** | Full SSH sessions running inside a PTY (beyond the current interactive prompt overlay). | High |
 | **Block actions** | Additional block operations: export to markdown, share, pin, bookmark. | Medium |
 | **Image rendering** | Inline image display in terminal output (iTerm2/Kitty protocol). | High |
 | **Ligature support** | Font ligature rendering for coding fonts like Fira Code. | Medium |
@@ -124,4 +139,4 @@ The initial release establishing the core terminal emulator.
 
 ## Contributing
 
-Want to work on one of these? Check the [contributing guide](../README.md#contributing) and open an issue to discuss your approach before starting.
+Want to work on one of these? Check the [contributing guide](https://github.com/djdanielsson/mosaicterm#contributing) and open an issue to discuss your approach before starting.

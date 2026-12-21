@@ -19,6 +19,8 @@ theme_name = "default-dark"
 | `default-light` | Clean light theme for daytime use |
 | `high-contrast` | High contrast theme for accessibility |
 
+MosaicTerm's active UI palette comes from the `[ui.theme]` section in your config file. The defaults match the dark theme described below. The `ThemeManager` API also provides three built-in preset themes and JSON import/export for programmatic use; `theme_name` (and the `--theme` CLI flag) validates/selects a manager preset, while rendered UI colors are read from `[ui.theme]` overrides.
+
 ## Customizing Colors
 
 Override individual colors in the `[ui.theme]` section. Colors accept hex strings (`"#RRGGBB"` or `"#RRGGBBAA"`) or `{r, g, b, a}` float structs.

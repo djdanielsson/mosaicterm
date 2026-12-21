@@ -1,6 +1,6 @@
 # Custom Prompt Guide
 
-MosaicTerm supports six prompt styles with full variable substitution and custom segment definitions.
+MosaicTerm supports six prompt styles with variable substitution and custom segment definitions.
 
 ---
 
@@ -11,22 +11,22 @@ Set the style in `~/.config/mosaicterm/config.toml`:
 ```toml
 [prompt]
 style = "minimal"  # classic | minimal | powerline | starship | ohmyzsh | custom
-show_git = true
-show_env = true
 ```
 
 | Style | Appearance |
 |-------|-----------|
-| `classic` | `(venv:myproject) user@host:~/workspace$ [main +2 !1]` |
-| `minimal` | `(myproject) ~/workspace main +2 !1 >` (default) |
-| `powerline` | Colored segments with Powerline arrow () separators |
-| `starship` | Colored text with emoji icons per context type |
-| `ohmyzsh` | `(myproject) user@host ~/workspace (main*) >` |
+| `classic` | `(envs) user@host:~/workspace$ [main +2 !1]` using `terminal.prompt_format` |
+| `minimal` | Same `terminal.prompt_format` base, with env contexts and git suffix (default) |
+| `powerline` | Colored segments with Powerline arrow separators |
+| `starship` | Colored path/git/context segments with icons and trailing `❯` |
+| `ohmyzsh` | `(envs) user@host ~/workspace (branch*) >` |
 | `custom` | User-defined segments (see below) |
+
+`classic` and `minimal` use `[terminal].prompt_format` (default `$USER@$HOSTNAME:$PWD$` with a trailing space), prepending active environment contexts and appending git status when present.
 
 ## Template Variables
 
-Available in `prompt_format` (used by classic/minimal) and custom segment `content` fields:
+Available in `terminal.prompt_format` (used by classic/minimal) and custom segment `content` fields:
 
 | Variable | Description | Example |
 |----------|-------------|---------|
@@ -43,11 +43,11 @@ Available in `prompt_format` (used by classic/minimal) and custom segment `conte
 | `$DOCKER` | Docker context | `default` |
 | `$KUBE` | Kubernetes context | `production` |
 
-Use `$$` to escape (e.g., `$$USER` renders as literal `$USER`).
+Use `$$` to escape the basic variables (e.g., `$$USER` renders as literal `$USER`).
 
 ## Basic Prompt Format
 
-The `prompt_format` string is used by **Classic** and **Minimal** styles for the main prompt text:
+The `terminal.prompt_format` string is used by **Classic** and **Minimal** styles for the main prompt text:
 
 ```toml
 [terminal]
@@ -65,12 +65,6 @@ prompt_format = "$USER@$HOSTNAME:$PWD$ "
 prompt_format = "$PWD > "
 # Output: ~/workspace >
 
-# Multi-line
-prompt_format = "$USER@$HOSTNAME [$PWD]\n$ "
-# Output:
-# ddaniels@macbook-pro [~/workspace]
-# $
-
 # With emoji
 prompt_format = "🚀 $PWD ▸ "
 # Output: 🚀 ~/workspace ▸
@@ -79,6 +73,8 @@ prompt_format = "🚀 $PWD ▸ "
 prompt_format = "$ "
 # Output: $
 ```
+
+The prompt is rendered as a single bounded line so long paths leave room for command input. When connected to a remote/container shell, MosaicTerm displays the prompt reported by that shell instead.
 
 ## Custom Segments
 
@@ -102,7 +98,7 @@ For full control, use `style = "custom"` with segment definitions. Each segment 
 | `"node"` | nvm Node.js is active |
 | `"docker"` | Docker context is set |
 
-If a segment has no condition, it always shows.
+If a segment has no condition, it always shows. Custom segments are joined with spaces, and if no segments are shown the prompt falls back to the Minimal style.
 
 ### Example: Developer Prompt
 
@@ -188,39 +184,30 @@ fg = "#B4B4C8"
 
 ## Style Details
 
-### Classic
+### Classic / Minimal
 
-Renders: `(envs) user@host:path$ [git]`
+Renders: `(envs) <terminal.prompt_format> [git]`
 
-- Environment contexts shown in yellow `(name:value)` before the main prompt
-- Main prompt in green, bold
-- Git status in light purple brackets after
-
-### Minimal
-
-Renders: `(envs) path git >`
-
-- Environment contexts shown in yellow `(value)`
-- Path in blue, bold
-- Git in green
-- Trailing `>` in gray
+- Environment contexts shown before the main prompt
+- Main prompt from `terminal.prompt_format` (default `user@host:path$` with a trailing space)
+- Git status in brackets after the main prompt
 
 ### Powerline
 
 Renders: ` env ` ` path ` ` git `
 
-- Colored background segments with Powerline arrow () separators
+- Colored background segments with Powerline arrow separators
 - White text on colored backgrounds
 - Git segment: green background for clean, orange for dirty
 - Requires a Nerd Font for arrow glyphs
 
 ### Starship
 
-Renders: `path git  env1  env2 ❯`
+Renders: `path git env1 env2 ❯`
 
 - Path in blue, bold
 - Git in green (clean) or red (dirty)
-- Environment contexts with emoji icons (🐍 Python, 🦀 Rust, 🐳 Docker, etc.)
+- Environment contexts with icons (Python, Node, Ruby, Rust, Go, Java, Docker, Kubernetes, AWS, Terraform)
 - Trailing `❯` in green
 
 ### OhMyZsh
@@ -242,7 +229,7 @@ For the best experience with all prompt styles:
 - **Fira Code** -- ligature support
 - **Cascadia Code** -- modern Microsoft font
 
-Powerline styles require a font with the Powerline arrow glyph (). Install any [Nerd Font](https://www.nerdfonts.com/) and set it in your config:
+Powerline styles require a font with the Powerline arrow glyph. Install any [Nerd Font](https://www.nerdfonts.com/) and set it in your config:
 
 ```toml
 [ui]
@@ -255,6 +242,7 @@ The prompt automatically updates when you:
 - Change directories (`cd`, `pushd`, `popd`, `z`)
 - Activate/deactivate environments
 - Switch git branches
+- Enter or exit an SSH or container session
 
 ## Related Documentation
 

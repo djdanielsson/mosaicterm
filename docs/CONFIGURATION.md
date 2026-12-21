@@ -6,35 +6,53 @@ Complete reference for all MosaicTerm configuration options.
 
 ## Config File Location
 
-MosaicTerm searches for config files in this order:
+MosaicTerm searches for configuration files in this order:
 
-1. `$MOSAICTERM_CONFIG` (environment variable override)
-2. `$XDG_CONFIG_HOME/mosaicterm/config.toml` (typically `~/.config/mosaicterm/config.toml`)
-3. `$XDG_CONFIG_HOME/mosaicterm.toml`
-4. `./mosaicterm.toml` (current directory)
-5. `./.mosaicterm.toml` (current directory, hidden)
+1. `--config <PATH>` command-line option
+2. `$MOSAICTERM_CONFIG` environment variable
+3. Platform config directory, typically:
+   - Linux: `$XDG_CONFIG_HOME/mosaicterm/config.toml` (or `~/.config/mosaicterm/config.toml`)
+   - macOS: `~/Library/Application Support/mosaicterm/config.toml`
+   - Windows: `%APPDATA%\mosaicterm\config.toml`
+4. `~/.mosaicterm/config.toml`
+5. `~/.config/mosaicterm/config.toml`
 
-Supported formats: TOML (default), JSON.
+Both `.toml` and `.json` files are supported. The current working directory is intentionally not searched, to prevent untrusted project directories from injecting configuration.
+
+## Command-Line Options
+
+| Option | Description |
+|--------|-------------|
+| `-c, --config <PATH>` | Load configuration from a specific file |
+| `-d, --debug` | Enable debug logging |
+| `-w, --width <WIDTH>` | Initial window width |
+| `-H, --height <HEIGHT>` | Initial window height |
+| `-t, --theme <THEME>` | Override theme (`default-dark`, `default-light`, `high-contrast`) |
+| `-h, --help` | Show help |
+| `-v, --version` | Show version |
 
 ## Environment Variables
 
 | Variable | Description |
 |----------|-------------|
 | `MOSAICTERM_CONFIG` | Override config file path |
-| `MOSAICTERM_LOG` | Set log level: `error`, `warn`, `info`, `debug`, `trace` |
+| `MOSAICTERM_DEBUG` | Enable debug mode (`1` or `true`) |
+| `RUST_LOG` | Logging filter, e.g. `error`, `warn`, `info`, `debug`, `trace` |
+| `MOSAICTERM_FORCE_X11` | Force the X11 backend on Wayland systems |
+| `MOSAICTERM_GHOSTTY_VT` | Absolute path to a libghostty-vt 1.x shared library for the TUI overlay |
 
 ---
 
 ## Full Example Config
 
-Below is a complete config file showing every option with its default value.
+Below is a config file showing the available options with their defaults.
 
 ```toml
 # ─── UI Settings ─────────────────────────────────────────────
 
 [ui]
-# Font family for terminal text. MosaicTerm searches OS font directories.
-# Install a Nerd Font for Powerline/icon support.
+# Font family for terminal text. MosaicTerm searches OS font directories
+# and falls back to the built-in monospace font.
 font_family = "JetBrains Mono"
 
 # Font size in points
@@ -67,16 +85,18 @@ word_wrap = true
 # ─── Terminal Settings ───────────────────────────────────────
 
 [terminal]
-# Shell type: "Bash" | "Zsh" | "Fish" | "PowerShell" | "Cmd"
-shell_type = "Bash"
+# Shell type: "Bash" | "Zsh" | "Fish" | "Ksh" | "Csh" | "Tcsh" | "Dash"
+#             | "PowerShell" | "Cmd" | "Other"
+# "Other" auto-detects the platform default shell.
+shell_type = "Other"
 
-# Path to shell executable (auto-detected from $SHELL if not set)
-shell_path = "/bin/bash"
+# Optional shell executable override (empty = auto-detect from $SHELL)
+shell_path = ""
 
-# Arguments passed to shell on startup
-shell_args = ["--login", "-i"]
+# Extra arguments passed to the shell on startup
+shell_args = []
 
-# Starting working directory (defaults to $HOME)
+# Starting working directory (defaults to $HOME / current directory)
 # working_directory = "/path/to/dir"
 
 # Terminal dimensions (columns, rows)
@@ -104,7 +124,7 @@ regular_command_timeout_secs = 0
 # Timeout for interactive commands in seconds (0 = disabled)
 interactive_command_timeout_secs = 0
 
-# Kill commands that exceed timeout (false = just mark completed)
+# Kill commands that exceed timeout (false = just mark failed)
 kill_on_timeout = false
 
 # Grace period in seconds before force-kill (only if kill_on_timeout = true)
@@ -135,13 +155,11 @@ timeout_ms = 10
 # Prompt style: "classic" | "minimal" | "powerline" | "starship" | "ohmyzsh" | "custom"
 style = "minimal"
 
-# Template format string (used by classic and minimal styles)
+# Legacy/reserved field. Classic and Minimal styles use [terminal].prompt_format.
 format = "$PWD > "
 
-# Show git branch/status in prompt
+# Accepted for compatibility; git/environment contexts are shown when available
 show_git = true
-
-# Show environment contexts (venv, nvm, etc.) in prompt
 show_env = true
 
 # Custom prompt segments (only used when style = "custom")
@@ -166,12 +184,6 @@ show_env = true
 # content = "> "
 # fg = "#64DC64"
 # bold = true
-
-# ─── Input Settings ──────────────────────────────────────────
-
-[input]
-# Maximum number of commands kept in the input history (navigable with up/down arrows)
-max_history = 100
 
 # ─── Session Persistence ────────────────────────────────────
 
@@ -261,7 +273,7 @@ enabled = true
 
 ## Prompt Template Variables
 
-Available in `prompt_format` and custom segment `content` fields:
+Available in `terminal.prompt_format` and custom segment `content` fields:
 
 | Variable | Description | Example |
 |----------|-------------|---------|
@@ -278,7 +290,7 @@ Available in `prompt_format` and custom segment `content` fields:
 | `$DOCKER` | Docker context | `default` |
 | `$KUBE` | Kubernetes context | `production` |
 
-Use `$$` to escape (e.g., `$$USER` renders as literal `$USER`).
+Use `$$` to escape the basic variables (e.g., `$$USER` renders as literal `$USER`).
 
 ## Custom Segment Conditions
 
@@ -296,4 +308,5 @@ When using `style = "custom"`, segments support a `condition` field:
 
 - [Theming Guide](THEMING.md) -- detailed color customization
 - [Custom Prompt Guide](CUSTOM_PROMPT.md) -- prompt styles and segments
+- [Terminal Backends](TERMINAL_BACKENDS.md) -- persistence and optional backends
 - [Quick Start](QUICKSTART.md) -- getting started

@@ -25,11 +25,12 @@ src/
 │   ├── mod.rs        # Core app struct, update loop, rendering, native menu bar,
 │   │                 # system font loading, notifications, icon discovery
 │   ├── input.rs      # Keyboard shortcuts, pane management
-│   ├── prompt.rs     # Prompt building (segments with colors)
+│   ├── prompt.rs     # Prompt building (segments with colors), bounded layout
 │   ├── context.rs    # Git status + environment context detection
-│   ├── commands.rs   # Command classification (cd, ssh, tui, etc.)
-│   ├── pane_tree.rs  # Split pane tree data structure
-│   ├── ssh.rs        # SSH session handling
+│   ├── commands.rs   # Command classification (cd, ssh, tui, nested shells, etc.)
+│   ├── pane_tree.rs  # Split pane tree data structure + saved layout
+│   ├── persistent.rs # Sessions dialog, layout restore, attach/end workflows
+│   ├── ssh.rs        # SSH/nested session handling and remote prompt parsing
 │   └── async_ops.rs  # Async operation helpers
 ├── config/
 │   ├── mod.rs        # Runtime Config struct, loading, merging, themes
@@ -40,6 +41,7 @@ src/
 │   └── watcher.rs    # Config file watching for hot-reload
 ├── session/
 │   ├── mod.rs        # Session module entry
+│   ├── persistent.rs # tmux session persistence/control-mode attach
 │   └── tmux_backend.rs  # TmuxSessionManager (CLI interaction)
 ├── pty/
 │   ├── mod.rs        # PTY module, PtyHandle
@@ -53,6 +55,8 @@ src/
 ├── terminal/
 │   ├── mod.rs        # Terminal struct (state, working dir, PTY handle)
 │   ├── ansi_parser.rs # ANSI escape code parser
+│   ├── osc.rs        # OSC 7/133/7501 event parser
+│   ├── program_status.rs # OSC 7501 program activity records
 │   ├── input.rs      # Terminal input handling
 │   ├── output.rs     # Terminal output processing
 │   ├── prompt.rs     # Terminal prompt detection
@@ -68,6 +72,7 @@ src/
 │   ├── metrics.rs    # Performance metrics (render_with_ctx)
 │   ├── ssh_prompt_overlay.rs
 │   ├── tui_overlay.rs   # Fullscreen TUI overlay (grace period, alt screen tracking)
+│   ├── ghostty_overlay.rs # Optional libghostty-vt engine binding
 │   └── viewport.rs   # Viewport management
 ├── models/
 │   ├── mod.rs
@@ -100,17 +105,17 @@ src/
 
 | Crate | Purpose |
 |-------|---------|
-| `eframe` 0.24 | GUI framework (re-exports `egui`) |
+| `eframe` 0.38 | GUI framework (re-exports `egui`, glow + clipboard) |
 | `portable-pty` 0.9 | Cross-platform PTY |
 | `vte` 0.15 | Terminal escape code parsing |
-| `tokio` 1.50 | Async runtime |
-| `serde` + `toml` | Configuration (TOML format) |
-| `git2` 0.20 | Git status detection |
+| `tokio` 1.51 | Async runtime |
+| `serde` + `toml` | Configuration (TOML/JSON) |
+| `git2` 0.21 | Git status detection |
+| `libloading` 0.8 | Optional libghostty-vt loading |
 | `chrono` | Timestamps |
 | `tracing` | Structured logging |
-| `arboard` | Clipboard |
 | `notify` | File watching |
-| `cocoa` 0.26 | macOS native menu bar (macOS only) |
+| `cocoa` 0.27 | macOS native menu bar (macOS only) |
 | `objc` 0.2 | Objective-C FFI for macOS APIs (macOS only) |
 
 ## Key Concepts
@@ -178,7 +183,7 @@ persistence = false
 auto_restore = false
 ```
 
-Env vars: `MOSAICTERM_CONFIG` (config path override), `MOSAICTERM_LOG` (log level).
+Env vars: `MOSAICTERM_CONFIG` (config path override), `MOSAICTERM_DEBUG`, `RUST_LOG` (log level), `MOSAICTERM_FORCE_X11`, `MOSAICTERM_GHOSTTY_VT`.
 
 See `docs/CONFIGURATION.md` for the complete reference with all options.
 

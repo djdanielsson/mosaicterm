@@ -1,5 +1,11 @@
 # Terminal backends
 
+## Shell events and nested sessions
+
+For Bash and Zsh, MosaicTerm installs a private startup hook that emits OSC 133 command-boundary marks with a per-session token and OSC 7 working-directory updates. Bash and Zsh shell integration reports command completion, exit status, and working directory changes directly; shells without integration fall back to prompt and process-state detection. Optional OSC 7501 reports from programs (working, blocked, done, error, plus progress and short messages) appear in the status bar while shell exit status remains independent. MosaicTerm replies to OSC 7501 capability queries.
+
+SSH sessions and nested interactive shells (`podman`/`docker`/`nerdctl`/`kubectl`/`oc exec`/`run`/`attach`, `su`, `sudo -i`/`-s`, `toolbox enter`, `distrobox enter`, `machinectl shell`) switch the pinned prompt to the nested shell's prompt. Prompt detection accumulates output across PTY reads, strips ANSI/OSC sequences, supports multi-line prompt context, and restores the local prompt when the nested shell exits. `Ctrl+D` sends EOF to the active PTY when the input is empty.
+
 ## Local and SSH persistence
 
 Set `session.persistence = true` to use tmux. MosaicTerm creates a dedicated tmux server and one session per pane. Closing the app or closing a pane detaches its client. **Sessions → End session** stops the selected shell. Enable `session.auto_restore = true` to reopen the previous split layout automatically, or use **Restore previous layout** from the Sessions dialog. MosaicTerm writes pane layout and session identifiers to disk. Recent output comes from tmux and appears as a separate block on reattach. [#132](https://github.com/djdanielsson/mosaicterm/issues/132)
