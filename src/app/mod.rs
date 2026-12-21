@@ -1531,6 +1531,15 @@ impl MosaicTermApp {
 
     /// Render context menu for command blocks
     fn render_context_menu(&mut self, ctx: &egui::Context) {
+        #[derive(Clone, Copy)]
+        enum MenuAction {
+            Rerun,
+            Kill,
+            CopyCommand,
+            CopyOutput,
+            CopyBoth,
+        }
+
         let just_opened = std::mem::take(&mut self.context_menu_just_opened);
 
         // Check if we have an active context menu
@@ -1568,72 +1577,212 @@ impl MosaicTermApp {
             return;
         };
 
-        // Create context menu
-        let mut menu_open = true;
-        let window_response = egui::Window::new("Context Menu")
-            .order(egui::Order::Foreground)
-            .fixed_pos(menu_pos)
-            .resizable(false)
-            .collapsible(false)
-            .title_bar(false)
-            .show(ctx, |ui| {
-                ui.set_min_width(150.0);
+        let can_rerun = self.can_submit_command();
+        let has_output = !output_lines.is_empty();
+        let (status_label, status_color) = match status {
+            ExecutionStatus::Running => ("running", self.ui_colors.blocks.status_running),
+            ExecutionStatus::Completed => ("ok", self.ui_colors.blocks.status_completed),
+            ExecutionStatus::Failed => ("fail", self.ui_colors.blocks.status_failed),
+            ExecutionStatus::Cancelled => ("cancel", self.ui_colors.blocks.status_cancelled),
+            ExecutionStatus::Pending => ("pending", self.ui_colors.blocks.status_pending),
+            ExecutionStatus::TuiMode => ("tui", self.ui_colors.blocks.status_tui),
+        };
 
-                if ui
-                    .add_enabled(
-                        self.can_submit_command(),
-                        egui::Button::new("Rerun Command"),
-                    )
-                    .clicked()
-                {
+        let preview: String = if command.chars().count() > 34 {
+            let mut shortened: String = command.chars().take(31).collect();
+            shortened.push_str("...");
+            shortened
+        } else {
+            command.clone()
+        };
+
+        let menu_width = 240.0;
+        let estimated_height = 218.0;
+        let screen = ctx.content_rect();
+        let pos = egui::pos2(
+            menu_pos.x.clamp(
+                screen.left() + 6.0,
+                (screen.right() - menu_width - 6.0).max(screen.left() + 6.0),
+            ),
+            menu_pos.y.clamp(
+                screen.top() + 6.0,
+                (screen.bottom() - estimated_height - 6.0).max(screen.top() + 6.0),
+            ),
+        );
+
+        let menu_bg = egui::Color32::from_rgb(
+            self.ui_colors.background.r().saturating_add(18),
+            self.ui_colors.background.g().saturating_add(18),
+            self.ui_colors.background.b().saturating_add(24),
+        );
+        let border_color = egui::Color32::from_rgb(
+            self.ui_colors.background.r().saturating_add(42),
+            self.ui_colors.background.g().saturating_add(42),
+            self.ui_colors.background.b().saturating_add(58),
+        );
+        let text_color = self.ui_colors.blocks.command_text;
+        let muted_color = self.ui_colors.blocks.timestamp;
+        let hover_fill = egui::Color32::from_rgba_unmultiplied(
+            self.ui_colors.accent.r(),
+            self.ui_colors.accent.g(),
+            self.ui_colors.accent.b(),
+            55,
+        );
+        let pressed_fill = egui::Color32::from_rgba_unmultiplied(
+            self.ui_colors.accent.r(),
+            self.ui_colors.accent.g(),
+            self.ui_colors.accent.b(),
+            90,
+        );
+
+        let mut chosen: Option<MenuAction> = None;
+        let area_response = egui::Area::new(egui::Id::unique("block_context_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(menu_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, border_color))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(6))
+                    .shadow(egui::Shadow {
+                        offset: [0, 6],
+                        blur: 18,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(130),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(menu_width - 12.0);
+
+                        // Header with status and command preview
+                        ui.horizontal(|ui| {
+                            let (dot_rect, _) = ui
+                                .allocate_exact_size(egui::vec2(10.0, 16.0), egui::Sense::hover());
+                            ui.painter()
+                                .circle_filled(dot_rect.center(), 3.0, status_color);
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(&preview)
+                                    .font(egui::FontId::monospace(11.0))
+                                    .color(muted_color),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(status_label)
+                                            .font(egui::FontId::monospace(10.0))
+                                            .color(status_color),
+                                    );
+                                },
+                            );
+                        });
+
+                        ui.add_space(5.0);
+                        ui.separator();
+                        ui.add_space(3.0);
+
+                        let row_width = ui.available_width();
+                        let mut menu_item =
+                            |ui: &mut egui::Ui, label: &str, enabled: bool, action: MenuAction| {
+                                let (rect, response) = ui.allocate_exact_size(
+                                    egui::vec2(row_width, 28.0),
+                                    egui::Sense::click(),
+                                );
+                                let response = if enabled {
+                                    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                } else {
+                                    response
+                                };
+                                let hovered = enabled && response.hovered();
+                                let pressed = enabled && response.is_pointer_button_down_on();
+                                let row_rect = rect.shrink2(egui::vec2(0.0, 1.0));
+
+                                if pressed || hovered {
+                                    ui.painter().rect_filled(
+                                        row_rect,
+                                        egui::CornerRadius::same(5),
+                                        if pressed { pressed_fill } else { hover_fill },
+                                    );
+                                }
+                                if hovered || pressed {
+                                    let stripe = egui::Rect::from_min_max(
+                                        egui::pos2(row_rect.left(), row_rect.top() + 5.0),
+                                        egui::pos2(row_rect.left() + 2.5, row_rect.bottom() - 5.0),
+                                    );
+                                    ui.painter().rect_filled(
+                                        stripe,
+                                        egui::CornerRadius::same(2),
+                                        self.ui_colors.accent,
+                                    );
+                                }
+
+                                let label_color = if !enabled {
+                                    muted_color.gamma_multiply(0.55)
+                                } else if hovered || pressed {
+                                    egui::Color32::WHITE
+                                } else {
+                                    text_color
+                                };
+                                ui.painter().text(
+                                    egui::pos2(row_rect.left() + 12.0, row_rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    label,
+                                    egui::FontId::proportional(13.0),
+                                    label_color,
+                                );
+
+                                if enabled && response.clicked() {
+                                    chosen = Some(action);
+                                }
+                            };
+
+                        menu_item(ui, "Rerun Command", can_rerun, MenuAction::Rerun);
+                        if status == ExecutionStatus::Running {
+                            menu_item(ui, "Kill Command", true, MenuAction::Kill);
+                        }
+
+                        ui.add_space(3.0);
+                        ui.separator();
+                        ui.add_space(3.0);
+
+                        menu_item(ui, "Copy Command", true, MenuAction::CopyCommand);
+                        menu_item(ui, "Copy Output", has_output, MenuAction::CopyOutput);
+                        menu_item(ui, "Copy Both", has_output, MenuAction::CopyBoth);
+                    });
+            });
+
+        let action_taken = chosen.is_some();
+        if let Some(action) = chosen {
+            match action {
+                MenuAction::Rerun => {
                     match executor::block_on(self.handle_command_input(command.clone())) {
                         Ok(()) => self.pane.input_prompt.add_to_history(command.clone()),
                         Err(error) => self.set_status_message(Some(error.to_string())),
                     }
-                    menu_open = false;
                 }
-
-                // Kill running command (only if still running)
-                if status == ExecutionStatus::Running && ui.button("Kill Command").clicked() {
-                    self.handle_interrupt_specific_command(block_id.clone());
-                    menu_open = false;
-                }
-
-                ui.separator();
-
-                // Copy command
-                if ui.button("Copy Command").clicked() {
+                MenuAction::Kill => self.handle_interrupt_specific_command(block_id.clone()),
+                MenuAction::CopyCommand => {
                     if let Ok(mut clipboard) = Clipboard::new() {
                         let _ = clipboard.set_text(&command);
                     }
-                    menu_open = false;
                 }
-
-                // Copy output
-                if ui.button("Copy Output").clicked() {
-                    let output_text = output_lines.join("\n");
+                MenuAction::CopyOutput => {
                     if let Ok(mut clipboard) = Clipboard::new() {
-                        let _ = clipboard.set_text(&output_text);
+                        let _ = clipboard.set_text(output_lines.join("\n"));
                     }
-                    menu_open = false;
                 }
-
-                // Copy both
-                if ui.button("Copy Both").clicked() {
-                    let output_text = output_lines.join("\n");
-                    let both_text = format!("{}\n{}", command, output_text);
+                MenuAction::CopyBoth => {
+                    let both_text = format!("{}\n{}", command, output_lines.join("\n"));
                     if let Ok(mut clipboard) = Clipboard::new() {
                         let _ = clipboard.set_text(&both_text);
                     }
-                    menu_open = false;
                 }
-            });
+            }
+        }
 
-        let menu_rect = window_response
-            .as_ref()
-            .map(|response| response.response.rect)
-            .unwrap_or(egui::Rect::NOTHING);
-        let close = !menu_open
+        let menu_rect = area_response.response.rect;
+        let close = action_taken
             || (!just_opened
                 && (ctx.input(|i| i.key_pressed(egui::Key::Escape))
                     || (ctx.input(|i| i.pointer.any_click())
@@ -2188,10 +2337,23 @@ impl MosaicTermApp {
 
     /// Render the fixed input area at the bottom
     fn render_fixed_input_area(&mut self, ui: &mut egui::Ui) {
+        let bg = self.ui_colors.background;
+        let block_bg = egui::Color32::from_rgb(
+            bg.r().saturating_add(4),
+            bg.g().saturating_add(4),
+            bg.b().saturating_add(5),
+        );
         let input_frame = egui::Frame::new()
-            .fill(self.ui_colors.background)
-            .inner_margin(egui::Margin::symmetric(10, 6))
-            .outer_margin(egui::Margin::ZERO);
+            .fill(block_bg)
+            .stroke(egui::Stroke::new(1.0_f32, self.ui_colors.blocks.border))
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .outer_margin(egui::Margin {
+                left: 4,
+                right: 4,
+                top: 4,
+                bottom: 6,
+            })
+            .corner_radius(egui::CornerRadius::same(4));
 
         let frame_response = input_frame.show(ui, |ui| {
             ui.horizontal_top(|ui| {
@@ -2480,8 +2642,35 @@ impl MosaicTermApp {
             })
         });
 
+        // Highlight the prompt block when the input is focused.
+        let input_focused = frame_response.inner.inner.0.has_focus();
+        let input_rect = frame_response.inner.inner.1;
+        if input_focused {
+            let rect = frame_response.response.rect;
+            let focus_color = self.ui_colors.input.focused_border;
+            ui.painter().rect_stroke(
+                rect,
+                egui::CornerRadius::same(4),
+                egui::Stroke::new(1.5_f32, focus_color),
+                egui::StrokeKind::Inside,
+            );
+            let stripe = egui::Rect::from_min_max(
+                egui::pos2(rect.left(), rect.top()),
+                egui::pos2(rect.left() + 2.5, rect.bottom()),
+            );
+            ui.painter().rect_filled(
+                stripe,
+                egui::CornerRadius {
+                    nw: 4,
+                    sw: 4,
+                    ne: 0,
+                    se: 0,
+                },
+                focus_color,
+            );
+        }
+
         // Render completion popup if visible (outside the input frame)
-        let (_input_response, input_rect) = frame_response.inner.inner;
         if self.completion_popup.is_visible() {
             if let Some(selected_text) = self.completion_popup.render(ui.ctx(), input_rect) {
                 // Apply the selected completion
@@ -2632,76 +2821,121 @@ impl MosaicTermApp {
 
     /// Render the history search popup (Ctrl+R)
     fn render_history_search_popup(&mut self, ctx: &egui::Context, input_rect: egui::Rect) {
-        // Request focus on search field if needed (before showing popup)
+        const MAX_VISIBLE_RESULTS: usize = 200;
+
+        let search_id = egui::Id::unique("history_search_input");
+        let opened_this_frame = self.history_search_needs_focus;
         if self.history_search_needs_focus {
-            let search_id = egui::Id::unique("history_search_input");
             ctx.memory_mut(|mem| mem.request_focus(search_id));
             self.history_search_needs_focus = false;
+            self.state_manager.set_history_search_selected(0);
         }
 
-        // Position popup above the input
-        let popup_width = input_rect.width().max(600.0);
-        let popup_height = 400.0;
-        let popup_x = input_rect.left();
-        let popup_y = input_rect.top() - popup_height - 10.0;
+        // Center the popup above the prompt block and keep it on-screen.
+        let screen = ctx.content_rect();
+        let panel_width = input_rect
+            .width()
+            .max(600.0)
+            .min((screen.width() - 24.0).max(320.0));
+        let panel_height = 420.0_f32.min((screen.height() - 120.0).max(240.0));
+        let popup_x = (input_rect.center().x - panel_width / 2.0).clamp(
+            screen.left() + 12.0,
+            (screen.right() - panel_width - 12.0).max(screen.left() + 12.0),
+        );
+        let popup_y = (input_rect.top() - panel_height - 12.0).max(screen.top() + 12.0);
+        let content_width = panel_width - 24.0;
+        let content_height = panel_height - 24.0;
+        let panel_bg = egui::Color32::from_rgb(
+            self.ui_colors.background.r().saturating_add(12),
+            self.ui_colors.background.g().saturating_add(12),
+            self.ui_colors.background.b().saturating_add(16),
+        );
+        let row_alt = egui::Color32::from_rgb(
+            self.ui_colors.background.r().saturating_add(6),
+            self.ui_colors.background.g().saturating_add(6),
+            self.ui_colors.background.b().saturating_add(9),
+        );
+        let selected_fill = egui::Color32::from_rgb(
+            self.ui_colors.accent.r().saturating_sub(30),
+            self.ui_colors.accent.g().saturating_sub(30),
+            self.ui_colors.accent.b().saturating_sub(10),
+        );
 
-        // Create popup above input
+        let mut selected_command: Option<String> = None;
+        let mut close_popup = false;
+        let mut scroll_to_selected = opened_this_frame;
+
         egui::Area::new(egui::Id::unique("history_search"))
             .fixed_pos(egui::pos2(popup_x, popup_y))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                egui::Frame::popup(ui.style())
-                    .fill(self.ui_colors.blocks.background)
-                    .stroke(egui::Stroke::new(2.0_f32, self.ui_colors.accent))
+                egui::Frame::new()
+                    .fill(panel_bg)
+                    .stroke(egui::Stroke::new(1.5_f32, self.ui_colors.accent))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(12))
+                    .shadow(egui::Shadow {
+                        offset: [0, 6],
+                        blur: 20,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(120),
+                    })
                     .show(ui, |ui| {
-                        ui.set_width(popup_width);
-                        ui.set_height(popup_height);
+                        ui.set_width(content_width);
+                        ui.set_height(content_height);
 
                         ui.vertical(|ui| {
                             // Title
                             ui.horizontal(|ui| {
-                                ui.heading(
-                                    egui::RichText::new("🔍 Search Command History (Ctrl+R)")
-                                        .color(self.ui_colors.status_bar.path),
+                                ui.label(
+                                    egui::RichText::new("History Search")
+                                        .font(egui::FontId::proportional(16.0))
+                                        .color(self.ui_colors.status_bar.path)
+                                        .strong(),
+                                );
+                                ui.label(
+                                    egui::RichText::new("Ctrl+R")
+                                        .font(egui::FontId::monospace(10.0))
+                                        .color(self.ui_colors.blocks.timestamp),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         ui.label(
                                             egui::RichText::new(
-                                                "↑↓ navigate • Enter to select • Esc to close",
+                                                "Up/Down: navigate   Enter: select   Esc: close",
                                             )
-                                            .color(egui::Color32::GRAY)
-                                            .size(11.0),
+                                            .font(egui::FontId::proportional(10.5))
+                                            .color(self.ui_colors.blocks.timestamp),
                                         );
                                     },
                                 );
                             });
 
+                            ui.add_space(6.0);
                             ui.separator();
                             ui.add_space(8.0);
 
-                            // Search input - ensure it gets focus
-                            let search_id = egui::Id::unique("history_search_input");
+                            // Search input
+                            let previous_query = self.history_search_query.clone();
                             let search_response = ui.add(
                                 egui::TextEdit::singleline(&mut self.history_search_query)
-                                    .hint_text("Type to search... (fuzzy matching)")
-                                    .font(egui::FontId::monospace(14.0))
+                                    .hint_text("Type to search history...")
+                                    .font(egui::FontId::monospace(13.5))
+                                    .text_color(self.ui_colors.input.text)
                                     .desired_width(f32::INFINITY)
+                                    .margin(egui::Vec2::new(8.0, 6.0))
                                     .id(search_id),
                             );
 
-                            // Force focus on search field - try multiple methods
                             let search_has_focus = search_response.has_focus()
                                 || ui.memory(|mem| mem.focused() == Some(search_id));
-                            if self.history_search_needs_focus || !search_has_focus {
+                            if !search_has_focus {
                                 ctx.memory_mut(|mem| mem.request_focus(search_id));
                                 search_response.request_focus();
-                                self.history_search_needs_focus = false;
                             }
 
-                            // If search field still doesn't have focus, intercept text input here as fallback
-                            // This prevents duplication since we check focus status here
+                            // Fallback text capture if the field somehow lacks focus.
                             if !search_has_focus {
                                 let mut text_to_add = String::new();
                                 ctx.input(|i| {
@@ -2714,6 +2948,11 @@ impl MosaicTermApp {
                                 if !text_to_add.is_empty() {
                                     self.history_search_query.push_str(&text_to_add);
                                 }
+                            }
+
+                            if self.history_search_query != previous_query {
+                                self.state_manager.set_history_search_selected(0);
+                                scroll_to_selected = true;
                             }
 
                             ui.add_space(8.0);
@@ -2737,44 +2976,64 @@ impl MosaicTermApp {
                                 self.history_manager.search(&self.history_search_query)
                             };
 
-                            // Handle arrow key navigation (check if search field is focused)
-                            let selected_idx = self.state_manager.get_history_search_selected();
+                            let visible_len = results.len().min(MAX_VISIBLE_RESULTS);
+                            let mut selected_idx = self.state_manager.get_history_search_selected();
+                            if visible_len == 0 {
+                                selected_idx = 0;
+                            } else if selected_idx >= visible_len {
+                                selected_idx = visible_len - 1;
+                                self.state_manager.set_history_search_selected(selected_idx);
+                            }
+
+                            // Handle keyboard navigation while the search field is focused.
                             let search_has_focus =
                                 ui.memory(|mem| mem.focused() == Some(search_id));
-
                             if search_has_focus || search_response.has_focus() {
                                 if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-                                    let new_selected = if results.is_empty() {
-                                        0
-                                    } else {
-                                        (selected_idx + 1).min(results.len() - 1)
-                                    };
-                                    self.state_manager.set_history_search_selected(new_selected);
-                                    ctx.input_mut(|i| i.events.clear()); // Consume event
-                                } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-                                    let new_selected = selected_idx.saturating_sub(1);
-                                    self.state_manager.set_history_search_selected(new_selected);
-                                    ctx.input_mut(|i| i.events.clear()); // Consume event
-                                } else if ctx.input(|i| i.key_pressed(egui::Key::Enter))
-                                    && !results.is_empty()
-                                {
-                                    // Select the highlighted command
-                                    if let Some(command) = results.get(selected_idx) {
-                                        self.pane.input_prompt.set_input(command.clone());
-                                        self.history_search_active = false;
-                                        self.state_manager.set_history_search_selected(0);
-                                        ctx.input_mut(|i| i.events.clear()); // Consume event
+                                    if visible_len > 0 {
+                                        let new_selected = (selected_idx + 1).min(visible_len - 1);
+                                        if new_selected != selected_idx {
+                                            selected_idx = new_selected;
+                                            self.state_manager
+                                                .set_history_search_selected(selected_idx);
+                                            scroll_to_selected = true;
+                                        }
                                     }
+                                    ctx.input_mut(|i| i.events.clear());
+                                    ctx.request_repaint();
+                                } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                                    if visible_len > 0 {
+                                        let new_selected = selected_idx.saturating_sub(1);
+                                        if new_selected != selected_idx {
+                                            selected_idx = new_selected;
+                                            self.state_manager
+                                                .set_history_search_selected(selected_idx);
+                                            scroll_to_selected = true;
+                                        }
+                                    }
+                                    ctx.input_mut(|i| i.events.clear());
+                                    ctx.request_repaint();
+                                } else if ctx.input(|i| i.key_pressed(egui::Key::Enter))
+                                    && visible_len > 0
+                                {
+                                    if let Some(command) = results.get(selected_idx) {
+                                        selected_command = Some(command.clone());
+                                        close_popup = true;
+                                    }
+                                    ctx.input_mut(|i| i.events.clear());
                                 }
                             }
 
+                            let results_height = (content_height - 132.0).max(120.0);
                             egui::ScrollArea::vertical()
-                                .max_height(280.0)
+                                .max_height(results_height)
+                                .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     if results.is_empty() {
+                                        ui.add_space(12.0);
                                         ui.label(
                                             egui::RichText::new("No matching commands found")
-                                                .color(egui::Color32::GRAY)
+                                                .color(self.ui_colors.blocks.timestamp)
                                                 .italics(),
                                         );
                                     } else {
@@ -2783,42 +3042,57 @@ impl MosaicTermApp {
                                                 "{} commands found",
                                                 results.len()
                                             ))
-                                            .color(egui::Color32::GRAY)
-                                            .size(11.0),
+                                            .font(egui::FontId::proportional(10.5))
+                                            .color(self.ui_colors.blocks.timestamp),
                                         );
                                         ui.add_space(4.0);
 
-                                        for (idx, command) in results.iter().enumerate().take(50) {
+                                        for (idx, command) in
+                                            results.iter().enumerate().take(MAX_VISIBLE_RESULTS)
+                                        {
                                             let is_selected = idx == selected_idx;
                                             let response = ui.add(
                                                 egui::Button::new(
                                                     egui::RichText::new(command)
-                                                        .font(egui::FontId::monospace(13.0))
+                                                        .font(egui::FontId::monospace(12.5))
                                                         .color(if is_selected {
-                                                            egui::Color32::from_rgb(255, 255, 255)
+                                                            egui::Color32::WHITE
                                                         } else {
-                                                            egui::Color32::from_rgb(200, 200, 220)
+                                                            self.ui_colors.blocks.output_text
                                                         }),
                                                 )
                                                 .fill(if is_selected {
-                                                    egui::Color32::from_rgb(60, 100, 180)
+                                                    selected_fill
                                                 } else if idx % 2 == 0 {
-                                                    egui::Color32::from_rgb(25, 25, 35)
+                                                    row_alt
                                                 } else {
-                                                    egui::Color32::from_rgb(20, 20, 30)
+                                                    panel_bg
                                                 })
-                                                .frame(false)
+                                                .stroke(if is_selected {
+                                                    egui::Stroke::new(
+                                                        1.0_f32,
+                                                        self.ui_colors.accent,
+                                                    )
+                                                } else {
+                                                    egui::Stroke::NONE
+                                                })
+                                                .corner_radius(egui::CornerRadius::same(4))
                                                 .min_size(egui::vec2(ui.available_width(), 28.0)),
                                             );
 
-                                            if response.clicked() {
-                                                // Apply the selected command to input
-                                                self.pane.input_prompt.set_input(command.clone());
-                                                self.history_search_active = false;
-                                                self.state_manager.set_history_search_selected(0);
+                                            if is_selected && scroll_to_selected {
+                                                ui.scroll_to_rect(
+                                                    response.rect,
+                                                    Some(egui::Align::Center),
+                                                );
                                             }
 
-                                            if response.hovered() {
+                                            if response.clicked() {
+                                                selected_command = Some(command.clone());
+                                                close_popup = true;
+                                            }
+
+                                            if response.hovered() && !is_selected {
                                                 self.state_manager.set_history_search_selected(idx);
                                             }
                                         }
@@ -2828,10 +3102,22 @@ impl MosaicTermApp {
                     });
             });
 
+        if let Some(command) = selected_command {
+            self.pane.input_prompt.set_input(command);
+            self.history_search_active = false;
+            self.state_manager.set_history_search_selected(0);
+            self.pane_focus_requested = true;
+        } else if close_popup {
+            self.history_search_active = false;
+            self.state_manager.set_history_search_selected(0);
+            self.pane_focus_requested = true;
+        }
+
         // Handle Escape to close
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.history_search_active = false;
             self.state_manager.set_history_search_selected(0);
+            self.pane_focus_requested = true;
         }
     }
 

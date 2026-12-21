@@ -62,8 +62,11 @@ impl MosaicTermApp {
             if self.history_search_active {
                 self.history_search_query.clear();
                 self.history_search_needs_focus = true; // Request focus on next frame
-                                                        // Request repaint to ensure popup shows immediately
+                self.state_manager.set_history_search_selected(0);
+                // Request repaint to ensure popup shows immediately
                 ctx.request_repaint();
+            } else {
+                self.pane_focus_requested = true;
             }
             // Only clear events if we're closing the popup, not opening it
             if !self.history_search_active {
