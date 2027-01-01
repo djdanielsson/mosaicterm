@@ -33,7 +33,8 @@ enum EscapeState {
     None,
     /// Saw ESC, waiting for the next byte to determine sequence type.
     Escape,
-    /// Inside a CSI sequence: ESC [ ... (terminated by an ASCII letter).
+    /// Inside a CSI sequence: ESC [ ... (parameters/intermediates then a
+    /// final byte in 0x40..=0x7E).
     Csi,
     /// Inside an oversized CSI sequence; ignore bytes until its final byte.
     CsiDiscard,
@@ -74,6 +75,8 @@ pub struct OutputProcessor {
     /// Buffer for the escape sequence currently being accumulated (so it can
     /// be discarded or handed to the ANSI parser once complete).
     escape_buf: String,
+    /// Whether the current CSI sequence has consumed an intermediate byte.
+    csi_saw_intermediate: bool,
     /// Maximum buffer size
     max_buffer_size: usize,
 }
@@ -113,6 +116,7 @@ impl OutputProcessor {
             line_counter: 0,
             escape_state: EscapeState::None,
             escape_buf: String::new(),
+            csi_saw_intermediate: false,
             max_buffer_size: 10 * 1024 * 1024, // 10MB
         }
     }
@@ -223,7 +227,10 @@ impl OutputProcessor {
                 EscapeState::Escape => {
                     self.escape_buf.push(ch);
                     match ch {
-                        '[' => self.escape_state = EscapeState::Csi,
+                        '[' => {
+                            self.csi_saw_intermediate = false;
+                            self.escape_state = EscapeState::Csi;
+                        }
                         ']' => self.escape_state = EscapeState::Osc,
                         // Control strings terminated by ST (ESC \).
                         'P' | '^' | '_' | 'X' => {
@@ -254,21 +261,63 @@ impl OutputProcessor {
                     self.escape_state = EscapeState::None;
                 }
 
-                // ----- CSI sequence: ESC [ params letter -----
-                EscapeState::Csi => {
-                    if self.escape_buf.len() + ch.len_utf8() > MAX_ESCAPE_SEQUENCE_BYTES {
-                        // Oversized sequence: discard it and ignore the rest
-                        // until its final byte so it can neither grow the
-                        // buffer nor leak into display text.
+                // ----- CSI sequence: ESC [ params/intermediates final -----
+                EscapeState::Csi => match ch {
+                    // CAN / SUB abort the sequence.
+                    '\x18' | '\x1a' => {
                         self.escape_buf.clear();
-                        self.escape_state = if Self::is_csi_final(ch) {
-                            EscapeState::None
+                        self.csi_saw_intermediate = false;
+                        self.escape_state = EscapeState::None;
+                    }
+                    // ESC starts a new escape sequence. Other C0 controls
+                    // (newline, CR, tab, BEL, ...) abort a malformed CSI and
+                    // are re-processed in the normal state so output is never
+                    // swallowed.
+                    '\x1b' | '\x00'..='\x17' | '\x19' | '\x1c'..='\x1f' => {
+                        self.escape_buf.clear();
+                        self.csi_saw_intermediate = false;
+                        self.escape_state = EscapeState::None;
+                        continue;
+                    }
+                    // Parameter bytes 0x30..=0x3F.
+                    '\x30'..='\x3f' => {
+                        if self.csi_saw_intermediate {
+                            // Parameter after an intermediate byte is
+                            // malformed; abort and re-process as text.
+                            self.escape_buf.clear();
+                            self.csi_saw_intermediate = false;
+                            self.escape_state = EscapeState::None;
+                            continue;
+                        }
+                        if self.escape_buf.len() + ch.len_utf8() > MAX_ESCAPE_SEQUENCE_BYTES {
+                            // Oversized sequence: discard it and ignore the
+                            // rest until its final byte so it can neither grow
+                            // the buffer nor leak into display text.
+                            self.escape_buf.clear();
+                            self.csi_saw_intermediate = false;
+                            self.escape_state = EscapeState::CsiDiscard;
                         } else {
-                            EscapeState::CsiDiscard
-                        };
-                    } else {
-                        self.escape_buf.push(ch);
-                        if Self::is_csi_final(ch) {
+                            self.escape_buf.push(ch);
+                        }
+                    }
+                    // Intermediate bytes 0x20..=0x2F.
+                    '\x20'..='\x2f' => {
+                        if self.escape_buf.len() + ch.len_utf8() > MAX_ESCAPE_SEQUENCE_BYTES {
+                            self.escape_buf.clear();
+                            self.csi_saw_intermediate = false;
+                            self.escape_state = EscapeState::CsiDiscard;
+                        } else {
+                            self.csi_saw_intermediate = true;
+                            self.escape_buf.push(ch);
+                        }
+                    }
+                    // Final bytes 0x40..=0x7E terminate the sequence.
+                    '\x40'..='\x7e' => {
+                        if self.escape_buf.len() + ch.len_utf8() > MAX_ESCAPE_SEQUENCE_BYTES {
+                            // Oversized sequence: discard without parsing.
+                            self.escape_buf.clear();
+                        } else {
+                            self.escape_buf.push(ch);
                             let seq = std::mem::take(&mut self.escape_buf);
                             let text_pos = self.current_line.len();
                             if let Ok(parsed) = self.ansi_parser.parse(&seq) {
@@ -281,17 +330,41 @@ impl OutputProcessor {
                                     self.current_ansi_codes.push(c);
                                 }
                             }
-                            self.escape_state = EscapeState::None;
                         }
-                    }
-                }
-
-                // ----- Oversized CSI: ignore until final byte -----
-                EscapeState::CsiDiscard => {
-                    if Self::is_csi_final(ch) || ch == '\x18' || ch == '\x1a' {
+                        self.csi_saw_intermediate = false;
                         self.escape_state = EscapeState::None;
                     }
-                }
+                    // DEL and non-ASCII bytes are invalid inside CSI; abort
+                    // and re-process the character as normal text.
+                    _ => {
+                        self.escape_buf.clear();
+                        self.csi_saw_intermediate = false;
+                        self.escape_state = EscapeState::None;
+                        continue;
+                    }
+                },
+
+                // ----- Oversized CSI: ignore until its final byte -----
+                EscapeState::CsiDiscard => match ch {
+                    // CAN / SUB cancel the oversized sequence.
+                    '\x18' | '\x1a' => {
+                        self.csi_saw_intermediate = false;
+                        self.escape_state = EscapeState::None;
+                    }
+                    // C0 controls and ESC abort it and are re-processed so
+                    // newlines and subsequent output are never swallowed.
+                    '\x1b' | '\x00'..='\x17' | '\x19' | '\x1c'..='\x1f' => {
+                        self.csi_saw_intermediate = false;
+                        self.escape_state = EscapeState::None;
+                        continue;
+                    }
+                    // Final bytes 0x40..=0x7E end the discarded sequence.
+                    _ if Self::is_csi_final(ch) => {
+                        self.csi_saw_intermediate = false;
+                        self.escape_state = EscapeState::None;
+                    }
+                    _ => {}
+                },
 
                 // ----- OSC sequence: ESC ] ... BEL  or  ESC ] ... ESC \ -----
                 EscapeState::Osc => match ch {
@@ -365,7 +438,7 @@ impl OutputProcessor {
     }
 
     fn is_csi_final(ch: char) -> bool {
-        ch.is_ascii_alphabetic() || ch == '@' || ch == '`'
+        matches!(ch, '\x40'..='\x7e')
     }
 
     /// Append one character to the current line while enforcing
@@ -448,6 +521,7 @@ impl OutputProcessor {
         // Discard any in-progress escape sequence
         self.escape_state = EscapeState::None;
         self.escape_buf.clear();
+        self.csi_saw_intermediate = false;
 
         self.pending_carriage_return = false;
         if !self.incomplete_utf8.is_empty() {
@@ -509,6 +583,7 @@ impl OutputProcessor {
         self.line_counter = 0;
         self.escape_state = EscapeState::None;
         self.escape_buf.clear();
+        self.csi_saw_intermediate = false;
     }
 
     /// Get buffer statistics
@@ -1117,6 +1192,109 @@ mod tests {
         let lines = processor.process_chunk(chunk).unwrap();
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "hi");
+    }
+
+    #[test]
+    fn test_csi_tilde_final_bytes_terminate_sequence() {
+        let mut processor = OutputProcessor::new();
+
+        // ESC[2~, ESC[6~ and bracketed paste ESC[200~ / ESC[201~ all end
+        // with '~' (0x7E), which is a valid CSI final byte.
+        let data = b"\x1b[2~\x1b[6~\x1b[200~first\x1b[201~\n\x1b[6~second\n";
+        let chunk = OutputChunk {
+            data: data.to_vec(),
+            timestamp: Utc::now(),
+            stream_type: StreamType::Stdout,
+            is_complete: true,
+        };
+
+        let lines = processor.process_chunk(chunk).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "first");
+        assert_eq!(lines[1].text, "second");
+    }
+
+    #[test]
+    fn test_all_csi_final_bytes_terminate_sequence() {
+        let mut processor = OutputProcessor::new();
+
+        // Every byte in 0x40..=0x7E is a valid CSI final byte.
+        let mut data = Vec::new();
+        for byte in 0x40u8..=0x7e {
+            data.extend_from_slice(b"\x1b[1");
+            data.push(byte);
+        }
+        data.extend_from_slice(b"ok\n");
+        let chunk = OutputChunk {
+            data,
+            timestamp: Utc::now(),
+            stream_type: StreamType::Stdout,
+            is_complete: true,
+        };
+
+        let lines = processor.process_chunk(chunk).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "ok");
+    }
+
+    #[test]
+    fn test_newline_inside_malformed_csi_emits_lines() {
+        let mut processor = OutputProcessor::new();
+
+        // A CSI without a final byte must not swallow the following lines.
+        let data = b"before\x1b[12\nHello\nWorld\n";
+        let chunk = OutputChunk {
+            data: data.to_vec(),
+            timestamp: Utc::now(),
+            stream_type: StreamType::Stdout,
+            is_complete: true,
+        };
+
+        let lines = processor.process_chunk(chunk).unwrap();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].text, "before");
+        assert_eq!(lines[1].text, "Hello");
+        assert_eq!(lines[2].text, "World");
+    }
+
+    #[test]
+    fn test_csi_cancelled_by_can_and_sub() {
+        let mut processor = OutputProcessor::new();
+
+        for cancel in *b"\x18\x1a" {
+            let mut data = b"\x1b[31".to_vec();
+            data.push(cancel);
+            data.extend_from_slice(b"ok\n");
+            let chunk = OutputChunk {
+                data,
+                timestamp: Utc::now(),
+                stream_type: StreamType::Stdout,
+                is_complete: true,
+            };
+
+            let lines = processor.process_chunk(chunk).unwrap();
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].text, "ok");
+        }
+    }
+
+    #[test]
+    fn test_oversized_csi_is_bounded_and_discarded() {
+        let mut processor = OutputProcessor::new();
+
+        let mut data = b"start\x1b[".to_vec();
+        data.extend(vec![b'1'; 10_000]);
+        data.extend_from_slice(b"mend\n");
+        let chunk = OutputChunk {
+            data,
+            timestamp: Utc::now(),
+            stream_type: StreamType::Stdout,
+            is_complete: true,
+        };
+
+        let lines = processor.process_chunk(chunk).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "startend");
     }
 
     #[test]
