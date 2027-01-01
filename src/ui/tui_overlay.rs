@@ -56,6 +56,18 @@ impl AnsiColor {
     }
 }
 
+/// Maximum number of bytes retained for a CSI parameter string.
+const MAX_CSI_PARAM_LEN: usize = 64;
+
+/// Parse a CSI repeat count, defaulting to 1 and clamping it to `limit`.
+fn parse_csi_count(params: &str, limit: usize) -> usize {
+    params
+        .parse::<usize>()
+        .unwrap_or(1)
+        .max(1)
+        .min(limit.max(1))
+}
+
 const DEFAULT_FG: AnsiColor = AnsiColor::rgb(204, 204, 204);
 const DEFAULT_BG: AnsiColor = AnsiColor::rgb(30, 30, 46);
 
@@ -327,7 +339,7 @@ impl ScreenBuffer {
             ch: ' ',
             style: CellStyle::default(),
         };
-        for _ in 0..n {
+        for _ in 0..n.min(self.rows) {
             if self.scroll_top < self.scroll_bottom && self.scroll_bottom < self.rows {
                 for r in self.scroll_top..self.scroll_bottom {
                     self.grid[r] = self.grid[r + 1].clone();
@@ -342,7 +354,7 @@ impl ScreenBuffer {
             ch: ' ',
             style: CellStyle::default(),
         };
-        for _ in 0..n {
+        for _ in 0..n.min(self.rows) {
             if self.scroll_top < self.scroll_bottom && self.scroll_bottom < self.rows {
                 for r in (self.scroll_top + 1..=self.scroll_bottom).rev() {
                     self.grid[r] = self.grid[r - 1].clone();
@@ -357,7 +369,7 @@ impl ScreenBuffer {
             ch: ' ',
             style: CellStyle::default(),
         };
-        for _ in 0..n {
+        for _ in 0..n.min(self.rows) {
             if self.cursor_row <= self.scroll_bottom && self.scroll_bottom < self.rows {
                 for r in (self.cursor_row + 1..=self.scroll_bottom).rev() {
                     self.grid[r] = self.grid[r - 1].clone();
@@ -372,7 +384,7 @@ impl ScreenBuffer {
             ch: ' ',
             style: CellStyle::default(),
         };
-        for _ in 0..n {
+        for _ in 0..n.min(self.rows) {
             if self.cursor_row <= self.scroll_bottom && self.scroll_bottom < self.rows {
                 for r in self.cursor_row..self.scroll_bottom {
                     self.grid[r] = self.grid[r + 1].clone();
@@ -388,7 +400,7 @@ impl ScreenBuffer {
                 ch: ' ',
                 style: self.current_style,
             };
-            for _ in 0..n {
+            for _ in 0..n.min(self.cols) {
                 if self.cursor_col < self.cols {
                     self.grid[self.cursor_row].pop();
                     self.grid[self.cursor_row].insert(self.cursor_col, blank);
@@ -404,7 +416,7 @@ impl ScreenBuffer {
                 ch: ' ',
                 style: self.current_style,
             };
-            for _ in 0..n {
+            for _ in 0..n.min(self.cols) {
                 if self.cursor_col < self.grid[self.cursor_row].len() {
                     self.grid[self.cursor_row].remove(self.cursor_col);
                     self.grid[self.cursor_row].push(blank);
@@ -704,7 +716,9 @@ impl TuiOverlay {
                             || next_ch == '>'
                             || next_ch == '!'
                         {
-                            params.push(next_ch);
+                            if params.len() < MAX_CSI_PARAM_LEN {
+                                params.push(next_ch);
+                            }
                             chars.next();
                         } else {
                             break;
@@ -798,31 +812,40 @@ impl TuiOverlay {
                 self.screen_buffer.move_cursor(row, col);
             }
             'A' => {
-                let n: usize = clean_params.parse().unwrap_or(1).max(1);
+                let n = parse_csi_count(clean_params, self.screen_buffer.rows);
                 self.screen_buffer.cursor_row = self.screen_buffer.cursor_row.saturating_sub(n);
             }
             'B' | 'e' => {
-                let n: usize = clean_params.parse().unwrap_or(1).max(1);
-                self.screen_buffer.cursor_row = (self.screen_buffer.cursor_row + n)
+                let n = parse_csi_count(clean_params, self.screen_buffer.rows);
+                self.screen_buffer.cursor_row = self
+                    .screen_buffer
+                    .cursor_row
+                    .saturating_add(n)
                     .min(self.screen_buffer.rows.saturating_sub(1));
             }
             'C' | 'a' => {
-                let n: usize = clean_params.parse().unwrap_or(1).max(1);
-                self.screen_buffer.cursor_col = (self.screen_buffer.cursor_col + n)
+                let n = parse_csi_count(clean_params, self.screen_buffer.cols);
+                self.screen_buffer.cursor_col = self
+                    .screen_buffer
+                    .cursor_col
+                    .saturating_add(n)
                     .min(self.screen_buffer.cols.saturating_sub(1));
             }
             'D' => {
-                let n: usize = clean_params.parse().unwrap_or(1).max(1);
+                let n = parse_csi_count(clean_params, self.screen_buffer.cols);
                 self.screen_buffer.cursor_col = self.screen_buffer.cursor_col.saturating_sub(n);
             }
             'E' => {
-                let n: usize = clean_params.parse().unwrap_or(1).max(1);
-                self.screen_buffer.cursor_row = (self.screen_buffer.cursor_row + n)
+                let n = parse_csi_count(clean_params, self.screen_buffer.rows);
+                self.screen_buffer.cursor_row = self
+                    .screen_buffer
+                    .cursor_row
+                    .saturating_add(n)
                     .min(self.screen_buffer.rows.saturating_sub(1));
                 self.screen_buffer.cursor_col = 0;
             }
             'F' => {
-                let n: usize = clean_params.parse().unwrap_or(1).max(1);
+                let n = parse_csi_count(clean_params, self.screen_buffer.rows);
                 self.screen_buffer.cursor_row = self.screen_buffer.cursor_row.saturating_sub(n);
                 self.screen_buffer.cursor_col = 0;
             }
@@ -876,31 +899,31 @@ impl TuiOverlay {
                 self.screen_buffer.cursor_col = 0;
             }
             'S' => {
-                let n: usize = clean_params.parse().unwrap_or(1).max(1);
+                let n = parse_csi_count(clean_params, self.screen_buffer.rows);
                 self.screen_buffer.scroll_up(n);
             }
             'T' => {
-                let n: usize = clean_params.parse().unwrap_or(1).max(1);
+                let n = parse_csi_count(clean_params, self.screen_buffer.rows);
                 self.screen_buffer.scroll_down(n);
             }
             'L' => {
-                let n: usize = clean_params.parse().unwrap_or(1).max(1);
+                let n = parse_csi_count(clean_params, self.screen_buffer.rows);
                 self.screen_buffer.insert_lines(n);
             }
             'M' => {
-                let n: usize = clean_params.parse().unwrap_or(1).max(1);
+                let n = parse_csi_count(clean_params, self.screen_buffer.rows);
                 self.screen_buffer.delete_lines(n);
             }
             '@' => {
-                let n: usize = clean_params.parse().unwrap_or(1).max(1);
+                let n = parse_csi_count(clean_params, self.screen_buffer.cols);
                 self.screen_buffer.insert_chars(n);
             }
             'P' => {
-                let n: usize = clean_params.parse().unwrap_or(1).max(1);
+                let n = parse_csi_count(clean_params, self.screen_buffer.cols);
                 self.screen_buffer.delete_chars(n);
             }
             'X' => {
-                let n: usize = clean_params.parse().unwrap_or(1).max(1);
+                let n = parse_csi_count(clean_params, self.screen_buffer.cols);
                 let row = self.screen_buffer.cursor_row;
                 let col = self.screen_buffer.cursor_col;
                 if row < self.screen_buffer.rows {
@@ -908,7 +931,7 @@ impl TuiOverlay {
                         ch: ' ',
                         style: self.screen_buffer.current_style,
                     };
-                    for c in col..(col + n).min(self.screen_buffer.cols) {
+                    for c in col..col.saturating_add(n).min(self.screen_buffer.cols) {
                         self.screen_buffer.grid[row][c] = blank;
                     }
                 }
@@ -1609,6 +1632,64 @@ mod tests {
     fn test_tui_overlay_default() {
         let overlay = TuiOverlay::default();
         assert!(!overlay.is_active());
+    }
+
+    #[test]
+    fn test_large_csi_cursor_counts_saturate() {
+        let mut overlay = TuiOverlay::new();
+        let huge = usize::MAX;
+
+        overlay.process_ansi_text(&format!("\x1b[{huge}B"));
+        assert_eq!(
+            overlay.screen_buffer.cursor_row,
+            overlay.screen_buffer.rows - 1
+        );
+
+        overlay.process_ansi_text(&format!("\x1b[{huge}C"));
+        assert_eq!(
+            overlay.screen_buffer.cursor_col,
+            overlay.screen_buffer.cols - 1
+        );
+
+        overlay.process_ansi_text(&format!("\x1b[{huge}E"));
+        assert_eq!(
+            overlay.screen_buffer.cursor_row,
+            overlay.screen_buffer.rows - 1
+        );
+        assert_eq!(overlay.screen_buffer.cursor_col, 0);
+    }
+
+    #[test]
+    fn test_large_csi_erase_chars_count_saturates() {
+        let mut overlay = TuiOverlay::new();
+        overlay.process_ansi_text("ABCDEF\x1b[1;4H");
+        overlay.process_ansi_text(&format!("\x1b[{}X", usize::MAX));
+        assert_eq!(overlay.screen_buffer.grid[0][2].ch, 'C');
+        assert_eq!(overlay.screen_buffer.grid[0][3].ch, ' ');
+        assert_eq!(overlay.screen_buffer.grid[0][5].ch, ' ');
+    }
+
+    #[test]
+    fn test_large_csi_repeat_counts_are_clamped() {
+        let mut overlay = TuiOverlay::new();
+        let huge = usize::MAX;
+
+        // These must complete immediately instead of looping `huge` times.
+        for cmd in ['S', 'T', 'L', 'M', '@', 'P', 'X', 'B', 'C', 'E'] {
+            overlay.process_ansi_text(&format!("\x1b[{huge}{cmd}"));
+        }
+        assert!(overlay.screen_buffer.cursor_row < overlay.screen_buffer.rows);
+        assert!(overlay.screen_buffer.cursor_col < overlay.screen_buffer.cols);
+    }
+
+    #[test]
+    fn test_csi_parameter_length_is_bounded() {
+        let mut overlay = TuiOverlay::new();
+        let long_params = "9".repeat(10_000);
+        overlay.process_ansi_text(&format!("\x1b[{long_params}A"));
+        overlay.process_ansi_text("ok");
+        assert_eq!(overlay.screen_buffer.grid[0][0].ch, 'o');
+        assert_eq!(overlay.screen_buffer.grid[0][1].ch, 'k');
     }
 
     #[test]
