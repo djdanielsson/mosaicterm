@@ -1,10 +1,10 @@
 //! Rune window lifecycle and terminal layout.
 
-use futures::executor;
 use mosaicterm::config::RuntimeConfig;
-use rune::{col, row, text, text_input, AppSpec, Cx, El, Key, KeyEvent, Tx};
+use rune::{col, row, text, AppSpec, Cx, El, Key, KeyEvent, Tx};
 
 use super::blocks::{color, history, mono};
+use super::command_input::{popups, prompt, COMMAND_INPUT};
 use super::{MosaicTermApp, PaneSession};
 
 pub(in crate::app) fn view(app: &MosaicTermApp, _: &mut Cx<MosaicTermApp>) -> El {
@@ -14,35 +14,13 @@ pub(in crate::app) fn view(app: &MosaicTermApp, _: &mut Cx<MosaicTermApp>) -> El
     let session = app.state_manager.active_session().expect("active session");
     let font = mono(ui.font_size as f32);
 
-    let prompt = row()
-        .key("prompt")
-        .w_full()
-        .gap(6.0)
-        .padding(8.0)
-        .fill(color(&theme.input.background))
-        .border(1.0, color(&theme.input.focused_border))
-        .radius(5.0)
-        .child(
-            text(app.pane.input_prompt.prompt_text())
-                .font(font)
-                .color(color(&theme.input.prompt))
-                .truncate(),
-        )
-        .child(
-            text_input(&app.pane.editor, font)
-                .key("command-input")
-                .label("Command input")
-                .single_line()
-                .grow(1.0)
-                .min_w(0.0)
-                .color(color(&theme.input.text))
-                .caret_color(color(&theme.input.cursor))
-                .selection_color(color(&theme.selection))
-                .on_edit(|app: &mut MosaicTermApp| &mut app.pane.editor)
-                .on_submit(|app: &mut MosaicTermApp, _| app.submit(false)),
-        );
+    let label = text(app.pane.prompt_text.as_str())
+        .font(font)
+        .color(color(&theme.input.prompt))
+        .truncate();
+    let prompt = prompt(app, label, font, theme);
 
-    col()
+    let mut root = col()
         .key("terminal")
         .w_full()
         .h_full()
@@ -50,10 +28,13 @@ pub(in crate::app) fn view(app: &MosaicTermApp, _: &mut Cx<MosaicTermApp>) -> El
         .fill(color(&theme.background))
         .on_layout(|app: &mut MosaicTermApp, [_, _, w, h]| app.viewport = [w, h])
         .on_window_focus(|app: &mut MosaicTermApp, focused, _| app.window_has_focus = focused)
-        .on_key_preview(key)
         .child(status_bar(app, &app.pane, session.command_history.len()))
         .child(history(app, active_id, &session.command_history))
-        .child(prompt)
+        .child(prompt);
+    if let Some(popup) = popups(app, theme, font) {
+        root = root.child(popup);
+    }
+    root
 }
 
 fn status_bar(app: &MosaicTermApp, pane: &PaneSession, count: usize) -> El {
@@ -93,18 +74,19 @@ pub(crate) fn launch(config: RuntimeConfig, size: (f32, f32), args: Vec<String>)
     AppSpec {
         min_size: Some((400.0, 300.0)),
         poll: Some(poll),
-        on_key: Some(key),
+        setup: Some(MosaicTermApp::setup_input),
         ..AppSpec::without_init("MosaicTerm", size, view)
     }
     .with_init(move || MosaicTermApp::with_config(config))
     .app_id("mosaicterm")
+    .on_key_capture(key)
     .args(args)
     .on_quit(|app, _| app.shutdown())
     .run();
 }
 
 fn poll(app: &mut MosaicTermApp, now: f64, tx: &mut Tx) -> bool {
-    let mut changed = false;
+    let mut changed = app.poll_input(tx);
     if !app.state_manager.is_initialization_attempted() {
         app.state_manager.set_initialization_attempted(true);
         if app.pane.terminal.is_none() && !app.pane.initializing {
@@ -124,7 +106,7 @@ fn poll(app: &mut MosaicTermApp, now: f64, tx: &mut Tx) -> bool {
     }
     tx.wake_at(app.next_tick);
     if std::mem::take(&mut app.pane_focus_requested) {
-        tx.focus_when_shown("command-input", false);
+        tx.focus_when_shown(COMMAND_INPUT, false);
     }
     if std::mem::take(&mut app.scroll_history_to_bottom) {
         tx.scroll_to_bottom_instant(format!("history-{}", app.pane_tree.active_id()));
@@ -152,8 +134,12 @@ fn key(app: &mut MosaicTermApp, event: &KeyEvent, tx: &mut Tx) -> bool {
                 app.handle_interrupt_command();
                 return true;
             }
-            Some('d') if app.pane.editor.text.is_empty() => {
+            Some('d') if app.pane.input.text().is_empty() && !app.history_search.open => {
                 app.handle_exit();
+                return true;
+            }
+            Some('r') => {
+                app.toggle_history(tx);
                 return true;
             }
             Some('l') => {
@@ -163,33 +149,32 @@ fn key(app: &mut MosaicTermApp, event: &KeyEvent, tx: &mut Tx) -> bool {
             _ => {}
         }
     }
-    if event.key == Key::Enter && event.mods.alt {
+    if event.key == Key::Enter && event.mods.alt && tx.focused() == Some(COMMAND_INPUT) {
         app.submit(true);
         return true;
     }
-    false
-}
-
-impl MosaicTermApp {
-    fn submit(&mut self, plain: bool) {
-        let input = self.pane.editor.text.clone();
-        let result = if plain && self.pane.pending_block.is_some() {
-            executor::block_on(self.send_plain_input(&input))
-        } else if !input.trim().is_empty() && self.can_submit_command() {
-            executor::block_on(self.handle_command_input(input.clone())).map(|()| {
-                self.pane.input_prompt.add_to_history(input);
-            })
-        } else {
-            return;
-        };
-        match result {
-            Ok(()) => {
-                self.pane.editor = rune::TextEdit::default();
-                self.pane.input_prompt.clear_input();
-                self.ghost_completion = None;
-                self.next_tick = 0.0;
-            }
-            Err(error) => self.set_status_message(Some(self.user_friendly_error(&error))),
+    let history = format!("history-{}", app.pane_tree.active_id());
+    match event.key {
+        Key::PageUp | Key::PageDown if !app.history_search.open => {
+            let direction = if event.key == Key::PageUp { -1.0 } else { 1.0 };
+            tx.read_scroll_offset(history.clone(), move |_: &mut MosaicTermApp, offset, tx| {
+                if let Some(offset) = offset {
+                    tx.scroll_to_y(
+                        history,
+                        offset.offset[1] + direction * offset.viewport[1] * 0.9,
+                    );
+                }
+            });
+            true
         }
+        Key::Home if event.mods.ctrl => {
+            tx.scroll_to_y(history, 0.0);
+            true
+        }
+        Key::End if event.mods.ctrl => {
+            tx.scroll_to_bottom(history);
+            true
+        }
+        _ => app.input_key(event, tx),
     }
 }

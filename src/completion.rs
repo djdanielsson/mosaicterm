@@ -146,7 +146,7 @@ impl CompletionProvider {
 
     /// Get completions for the given input
     pub fn get_completions(&mut self, input: &str, working_dir: &Path) -> Result<CompletionResult> {
-        let input_trimmed = input.trim();
+        let input_trimmed = input.trim_start();
 
         // Parse the input to determine what to complete
         let parts: Vec<&str> = input_trimmed.split_whitespace().collect();

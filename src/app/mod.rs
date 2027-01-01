@@ -58,6 +58,7 @@
 // Submodules
 mod async_ops;
 mod blocks;
+mod command_input;
 mod view;
 
 pub(super) use view::launch;
@@ -70,9 +71,10 @@ mod persistent;
 mod prompt;
 mod ssh;
 
+use command_input::{CommandInput, HistorySearch, Suggestions};
+#[cfg(test)]
 use eframe::egui;
 use futures::executor;
-use mosaicterm::completion::CompletionProvider;
 use mosaicterm::config::{prompt::PromptFormatter, RuntimeConfig, TerminalConfig};
 use mosaicterm::context::ContextDetector;
 use mosaicterm::error::Result;
@@ -85,7 +87,6 @@ use mosaicterm::terminal::{
     program_status::{ProgramEvent, ProgramStatuses, FEATURE_REPLY},
     Terminal, TerminalFactory,
 };
-use mosaicterm::ui::{CompletionPopup, InputPrompt};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -160,8 +161,8 @@ struct PaneSession {
     initializing: bool,
     persistent: Option<PersistentSession>,
     status_message: Option<String>,
-    input_prompt: InputPrompt,
-    editor: rune::TextEdit,
+    input: CommandInput,
+    prompt_text: String,
     prompt_segments: Vec<mosaicterm::config::prompt::PromptSegment>,
     pending_block: Option<String>,
     expect_command_echo: bool,
@@ -202,17 +203,12 @@ pub struct MosaicTermApp {
     pane_focus_requested: bool,
     /// PTY manager for process management (with per-terminal locking)
     pty_manager: Arc<PtyManager>,
-    /// UI components
-    completion_popup: CompletionPopup,
+    suggestions: Suggestions,
     show_metrics: bool,
     /// Runtime configuration
     runtime_config: RuntimeConfig,
-    /// Completion provider
-    completion_provider: CompletionProvider,
     /// History manager for persistent command history
     history_manager: mosaicterm::history::HistoryManager,
-    /// Ghost completion text (shown dimmed after cursor, accepted with Tab or Right arrow)
-    ghost_completion: Option<String>,
     /// Whether custom fonts have been loaded
     fonts_loaded: bool,
     /// Whether to show the About dialog
@@ -223,12 +219,7 @@ pub struct MosaicTermApp {
     startup_messages: Vec<String>,
     /// Whether the application window currently has OS focus
     window_has_focus: bool,
-    /// Flag to show history search popup
-    history_search_active: bool,
-    /// Current history search query
-    history_search_query: String,
-    /// Flag to request focus on history search input (set when popup opens)
-    history_search_needs_focus: bool,
+    history_search: HistorySearch,
     /// Prompt formatter for custom prompts
     prompt_formatter: PromptFormatter,
     /// Context detector for environment tracking (venv, nvm, conda, etc.)
@@ -594,9 +585,6 @@ impl MosaicTermApp {
         // Create terminal factory
         let terminal_factory = TerminalFactory::new(pty_manager.clone());
 
-        // Create UI components
-        let completion_popup = CompletionPopup::new();
-
         let runtime_config = RuntimeConfig::new().unwrap_or_else(|e| {
             error!("Failed to create runtime config: {}", e);
             warn!("Using minimal default configuration to continue");
@@ -618,11 +606,9 @@ impl MosaicTermApp {
             .with_custom_segments(prompt_segments);
 
         // Create input prompt with initial prompt rendering
-        let mut input_prompt = InputPrompt::new();
         let working_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
         let initial_prompt = prompt_formatter.render(&working_dir);
         info!("Initial prompt rendered as: '{}'", initial_prompt);
-        input_prompt.set_prompt(&initial_prompt);
 
         // Create Tokio runtime for async operations
         // Try multi-threaded first, fallback to single-threaded if that fails
@@ -695,29 +681,25 @@ impl MosaicTermApp {
         Self {
             state_manager,
             pane: PaneSession {
-                input_prompt,
+                prompt_text: initial_prompt,
                 ..Default::default()
             },
             pane_tree,
             pane_focus_requested: true,
             pty_manager,
-            completion_popup,
+            suggestions: Suggestions::default(),
             show_metrics: false,
             runtime_config,
-            completion_provider: CompletionProvider::new(),
             history_manager: mosaicterm::history::HistoryManager::new().unwrap_or_else(|e| {
                 error!("Failed to create history manager: {}", e);
                 mosaicterm::history::HistoryManager::default()
             }),
-            ghost_completion: None,
             fonts_loaded: false,
             show_about_dialog: false,
             show_dev_panel: false,
             startup_messages: Vec::new(),
             window_has_focus: true,
-            history_search_active: false,
-            history_search_query: String::new(),
-            history_search_needs_focus: false,
+            history_search: HistorySearch::default(),
             prompt_formatter,
             context_detector: ContextDetector::new(),
             runtime,
@@ -890,13 +872,12 @@ impl MosaicTermApp {
             self.pane.ssh_remote_prompt.as_deref(),
             self.pane.ssh_session_command.as_deref(),
         );
-        let prompt_str: String = self
+        self.pane.prompt_text = self
             .pane
             .prompt_segments
             .iter()
-            .map(|s| s.text.clone())
+            .map(|s| s.text.as_str())
             .collect();
-        self.pane.input_prompt.set_prompt(&prompt_str);
     }
 
     /// Update active environment contexts based on current shell environment
@@ -1169,147 +1150,6 @@ impl MosaicTermApp {
 }
 
 impl MosaicTermApp {
-    /// Compute a ghost completion suggestion for the current input.
-    /// Returns the full suggested text (including what's already typed).
-    fn compute_ghost_completion(&mut self, input: &str) -> Option<String> {
-        if self.is_persistent_remote() {
-            return None;
-        }
-
-        if input.is_empty() {
-            return None;
-        }
-
-        let working_dir = self
-            .pane
-            .terminal
-            .as_ref()
-            .map(|t| t.get_working_directory().to_path_buf())
-            .unwrap_or_else(|| {
-                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"))
-            });
-
-        if let Ok(result) = self
-            .completion_provider
-            .get_completions(input, &working_dir)
-        {
-            if let Some(first) = result.suggestions.first() {
-                let parts: Vec<&str> = input.rsplitn(2, char::is_whitespace).collect();
-                if parts.len() == 2 {
-                    let prefix = parts[1];
-                    let suggested = format!("{} {}", prefix, first.text);
-                    if suggested != input && suggested.starts_with(input) {
-                        return Some(suggested);
-                    }
-                } else if first.text.starts_with(input) && first.text != input {
-                    return Some(first.text.clone());
-                }
-            }
-        }
-        None
-    }
-
-    /// Handle tab key press for completions
-    fn handle_tab_completion(&mut self, input: &str, input_rect: egui::Rect) {
-        if self.is_persistent_remote() {
-            return;
-        }
-
-        let now = std::time::Instant::now();
-
-        // Check if this is a double-tab (within 500ms)
-        let is_double_tab = self
-            .state_manager
-            .last_tab_press()
-            .map(|last| now.duration_since(last).as_millis() < 500)
-            .unwrap_or(false);
-
-        debug!(
-            "Tab pressed! Input: '{}', Double-tab: {}",
-            input, is_double_tab
-        );
-
-        self.state_manager.set_last_tab_press(Some(now));
-
-        // Show completions on double-tab
-        if is_double_tab {
-            let working_dir = self
-                .pane
-                .terminal
-                .as_ref()
-                .map(|t| t.get_working_directory().to_path_buf())
-                .unwrap_or_else(|| {
-                    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"))
-                });
-
-            debug!("Getting completions for '{}' in {:?}", input, working_dir);
-
-            // Get completions
-            if let Ok(result) = self
-                .completion_provider
-                .get_completions(input, &working_dir)
-            {
-                debug!("Got {} completions", result.len());
-                if result.len() == 1 {
-                    // Only one match - auto-complete it
-                    let completion = &result.suggestions[0];
-                    self.apply_completion(&completion.text);
-                    self.state_manager.set_completion_just_applied(true);
-                    debug!("Auto-completed single match: {}", completion.text);
-                } else if !result.is_empty() {
-                    // Multiple matches - show popup
-                    let popup_pos = egui::pos2(input_rect.left(), input_rect.bottom() + 5.0);
-                    self.completion_popup.show(result, popup_pos);
-                    debug!("Showing completion popup at {:?}", popup_pos);
-                } else {
-                    debug!("No completions found");
-                }
-            } else {
-                warn!("Failed to get completions");
-            }
-        }
-        // First tab does nothing - wait for double-tab
-    }
-
-    /// Apply a completion to the input
-    fn apply_completion(&mut self, completion: &str) {
-        let current_input = self.pane.input_prompt.current_input();
-        let parts: Vec<&str> = current_input.split_whitespace().collect();
-
-        let new_input = if parts.len() <= 1 {
-            // Completing command - add space after
-            format!("{} ", completion)
-        } else {
-            // Completing argument (path) - append to existing path
-            let last_part = parts.last().unwrap_or(&"");
-
-            // Find where the last path component starts
-            // Handle cases like "cd Desktop/Do" -> "cd Desktop/Documents/"
-            let last_slash_pos = last_part.rfind('/');
-            let prefix = if let Some(pos) = last_slash_pos {
-                &last_part[..=pos]
-            } else {
-                ""
-            };
-
-            // Build the new last part by combining prefix and completion
-            let new_last_part = if prefix.is_empty() {
-                completion.to_string()
-            } else {
-                format!("{}{}", prefix, completion)
-            };
-
-            // Replace the last part with the completed version
-            let mut new_parts = parts[..parts.len() - 1].to_vec();
-            new_parts.push(&new_last_part);
-
-            // Don't add space after directories to allow continuing to tab through subdirs
-            new_parts.join(" ")
-        };
-
-        self.pane.input_prompt.set_input(new_input);
-    }
-
     fn activate_pane(&mut self, id: &str) {
         let previous = self.pane_tree.active_id().to_string();
         if id != previous {
@@ -1337,9 +1177,7 @@ impl MosaicTermApp {
         }
         self.update_prompt();
         self.pane_focus_requested = true;
-        self.ghost_completion = None;
-        self.completion_popup.hide();
-        self.history_search_active = false;
+        self.close_input_popups();
     }
 
     fn resize_session(pty_manager: &PtyManager, session: &mut PaneSession, size: (u16, u16)) {
