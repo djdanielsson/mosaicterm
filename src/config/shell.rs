@@ -195,10 +195,10 @@ impl ShellManager {
             Some(ShellType::Fish)
         } else if path_lower.contains("ksh") {
             Some(ShellType::Ksh)
-        } else if path_lower.contains("csh") {
-            Some(ShellType::Csh)
         } else if path_lower.contains("tcsh") {
             Some(ShellType::Tcsh)
+        } else if path_lower.contains("csh") {
+            Some(ShellType::Csh)
         } else if path_lower.contains("dash") {
             Some(ShellType::Dash)
         } else if path_lower.contains("pwsh") || path_lower.contains("powershell") {
@@ -668,6 +668,28 @@ mod tests {
             Some(ShellType::PowerShell)
         );
         assert_eq!(manager.detect_shell_from_path("/unknown/shell"), None);
+    }
+
+    #[test]
+    fn test_shell_detection_tcsh_and_csh() {
+        let manager = ShellManager::new();
+
+        assert_eq!(
+            manager.detect_shell_from_path("/bin/tcsh"),
+            Some(ShellType::Tcsh)
+        );
+        assert_eq!(
+            manager.detect_shell_from_path("/usr/bin/tcsh"),
+            Some(ShellType::Tcsh)
+        );
+        assert_eq!(
+            manager.detect_shell_from_path("/bin/csh"),
+            Some(ShellType::Csh)
+        );
+        assert_eq!(
+            manager.detect_shell_from_path("/usr/bin/csh"),
+            Some(ShellType::Csh)
+        );
     }
 
     #[test]
