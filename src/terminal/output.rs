@@ -325,10 +325,19 @@ impl OutputProcessor {
     ///
     /// Any residual CSI sequences that were not fully consumed by the state
     /// machine (e.g. embedded in the text) are re-parsed here; the codes
-    /// already tracked in `current_ansi_codes` are merged in.
-    fn emit_line(&mut self, timestamp: DateTime<Utc>, _stream_type: StreamType) -> Result<()> {
+    /// already tracked in `current_ansi_codes` are merged in. Both buffers are
+    /// always cleared.
+    fn push_current_line(&mut self, timestamp: DateTime<Utc>) {
         if !self.current_line.is_empty() || !self.current_ansi_codes.is_empty() {
-            let parsed = self.ansi_parser.parse(&self.current_line)?;
+            let parsed = self
+                .ansi_parser
+                .parse(&self.current_line)
+                .unwrap_or_else(|_| ParsedText {
+                    original_text: self.current_line.clone(),
+                    clean_text: self.current_line.clone(),
+                    ansi_codes: Vec::new(),
+                    position_map: Vec::new(),
+                });
 
             let mut codes = std::mem::take(&mut self.current_ansi_codes);
             codes.extend(parsed.ansi_codes);
@@ -349,14 +358,16 @@ impl OutputProcessor {
 
         self.current_line.clear();
         self.current_ansi_codes.clear();
+    }
 
+    /// Finish the current line and push it into `processed_lines`.
+    fn emit_line(&mut self, timestamp: DateTime<Utc>, _stream_type: StreamType) -> Result<()> {
+        self.push_current_line(timestamp);
         Ok(())
     }
 
     /// Flush all pending lines
     pub fn flush_lines(&mut self) -> Vec<OutputLine> {
-        let mut result = Vec::new();
-
         // Discard any in-progress escape sequence
         self.escape_state = EscapeState::None;
         self.escape_buf.clear();
@@ -368,31 +379,12 @@ impl OutputProcessor {
             self.incomplete_utf8.clear();
         }
 
-        // Add any remaining content as a line
-        if !self.current_line.is_empty() {
-            let parsed = self
-                .ansi_parser
-                .parse(&self.current_line)
-                .unwrap_or_else(|_| ParsedText {
-                    original_text: self.current_line.clone(),
-                    clean_text: self.current_line.clone(),
-                    ansi_codes: Vec::new(),
-                    position_map: Vec::new(),
-                });
-
-            let output_line = OutputLine::with_ansi_codes(
-                parsed.clean_text,
-                parsed.ansi_codes,
-                self.line_counter,
-            );
-
-            result.push(output_line);
-            self.line_counter += 1;
-            self.current_line.clear();
-            self.current_ansi_codes.clear();
-        }
+        // Use the same merge/emit path as newline-terminated lines so tracked
+        // ANSI codes are preserved and both line buffers are always cleared.
+        self.push_current_line(Utc::now());
 
         // Move all processed lines to result
+        let mut result = Vec::new();
         while let Some(line) = self.processed_lines.pop_front() {
             result.push(line);
         }
@@ -413,7 +405,9 @@ impl OutputProcessor {
 
     /// Check if there are pending lines
     pub fn has_pending_lines(&self) -> bool {
-        !self.processed_lines.is_empty() || !self.current_line.is_empty()
+        !self.processed_lines.is_empty()
+            || !self.current_line.is_empty()
+            || !self.current_ansi_codes.is_empty()
     }
 
     /// Get the number of processed lines
@@ -651,6 +645,87 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "Hello");
         assert!(!processor.has_pending_lines());
+    }
+
+    #[test]
+    fn test_flush_lines_preserves_tracked_ansi_styles_on_partial_line() {
+        let mut processor = OutputProcessor::new();
+
+        processor
+            .process_chunk(OutputChunk {
+                data: b"\x1b[31mRed".to_vec(),
+                timestamp: Utc::now(),
+                stream_type: StreamType::Stdout,
+                is_complete: false,
+            })
+            .unwrap();
+
+        let lines = processor.flush_lines();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "Red");
+        assert_eq!(lines[0].ansi_codes.len(), 1);
+        assert_eq!(lines[0].ansi_codes[0].code, "\x1b[31m");
+        assert_eq!(lines[0].ansi_codes[0].position, 0);
+        assert!(!processor.has_pending_lines());
+    }
+
+    #[test]
+    fn test_completed_chunk_preserves_tracked_ansi_styles_on_partial_line() {
+        let mut processor = OutputProcessor::new();
+
+        let lines = processor
+            .process_chunk(OutputChunk {
+                data: b"\x1b[32mDone".to_vec(),
+                timestamp: Utc::now(),
+                stream_type: StreamType::Stdout,
+                is_complete: true,
+            })
+            .unwrap();
+
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "Done");
+        assert_eq!(lines[0].ansi_codes.len(), 1);
+        assert_eq!(lines[0].ansi_codes[0].code, "\x1b[32m");
+        assert_eq!(lines[0].ansi_codes[0].position, 0);
+    }
+
+    #[test]
+    fn test_ansi_only_pending_state_is_reported_and_cleared_on_flush() {
+        let mut processor = OutputProcessor::new();
+
+        processor
+            .process_chunk(OutputChunk {
+                data: b"\x1b[31m".to_vec(),
+                timestamp: Utc::now(),
+                stream_type: StreamType::Stdout,
+                is_complete: false,
+            })
+            .unwrap();
+
+        assert!(processor.has_pending_lines());
+
+        let flushed = processor.flush_lines();
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].text, "");
+        assert_eq!(flushed[0].ansi_codes.len(), 1);
+        assert_eq!(flushed[0].ansi_codes[0].code, "\x1b[31m");
+        assert!(!processor.has_pending_lines());
+
+        let lines = processor
+            .process_chunk(OutputChunk {
+                data: b"plain\n".to_vec(),
+                timestamp: Utc::now(),
+                stream_type: StreamType::Stdout,
+                is_complete: true,
+            })
+            .unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "plain");
+        assert!(
+            lines[0].ansi_codes.is_empty(),
+            "stale ANSI codes leaked into next line: {:?}",
+            lines[0].ansi_codes
+        );
     }
 
     #[test]
