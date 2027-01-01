@@ -745,6 +745,12 @@ impl Color {
         let hex = hex.trim_start_matches('#');
         let len = hex.len();
 
+        // Reject non-ASCII and non-hex input before slicing so multi-byte UTF-8
+        // characters can never cause a panic on a non-char-boundary index.
+        if !matches!(len, 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ConfigError::InvalidHexColor(hex.to_string()));
+        }
+
         let (r, g, b, a) = match len {
             6 => {
                 let r = u8::from_str_radix(&hex[0..2], 16)?;
@@ -1008,6 +1014,31 @@ mod tests {
 
         let color_with_alpha = Color::from_hex("#FF000080").unwrap();
         assert_eq!(color_with_alpha.a, 128.0 / 255.0);
+    }
+
+    #[test]
+    fn test_color_from_hex_rejects_non_ascii_and_invalid() {
+        // 6 bytes, but slicing at byte 2 would split a multi-byte UTF-8 character.
+        assert!(Color::from_hex("#🔥ab").is_err());
+        assert!(Color::from_hex("🔥ab").is_err());
+        assert!(Color::from_hex("#ééé").is_err());
+        // Odd length / wrong length.
+        assert!(Color::from_hex("#FFF").is_err());
+        assert!(Color::from_hex("#FFFFF").is_err());
+        // Invalid hex digits with valid length.
+        assert!(Color::from_hex("#GGGGGG").is_err());
+        assert!(Color::from_hex("#FF0000ZZ").is_err());
+    }
+
+    #[test]
+    fn test_deserialize_non_ascii_color_returns_error() {
+        #[derive(Deserialize)]
+        struct Wrapper {
+            color: Color,
+        }
+
+        let result: Result<Wrapper, _> = toml::from_str("color = \"🔥ab\"");
+        assert!(result.is_err());
     }
 
     #[test]

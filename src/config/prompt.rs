@@ -623,7 +623,9 @@ fn format_pwd(working_dir: &Path) -> String {
 
 fn parse_color_string(s: &str) -> Option<egui::Color32> {
     let s = s.trim().trim_start_matches('#');
-    if s.len() == 6 {
+    // Reject non-ASCII and non-hex input before slicing so multi-byte UTF-8
+    // characters can never cause a panic on a non-char-boundary index.
+    if s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
         let r = u8::from_str_radix(&s[0..2], 16).ok()?;
         let g = u8::from_str_radix(&s[2..4], 16).ok()?;
         let b = u8::from_str_radix(&s[4..6], 16).ok()?;
@@ -712,6 +714,48 @@ mod tests {
         assert!(formatted.contains("+2"));
         assert!(formatted.contains("!3"));
         assert!(formatted.contains("?1"));
+    }
+
+    #[test]
+    fn test_parse_color_string_valid() {
+        assert_eq!(
+            parse_color_string("#FF0000"),
+            Some(egui::Color32::from_rgb(255, 0, 0))
+        );
+        assert_eq!(
+            parse_color_string("00FF00"),
+            Some(egui::Color32::from_rgb(0, 255, 0))
+        );
+    }
+
+    #[test]
+    fn test_parse_color_string_rejects_non_ascii_and_invalid() {
+        // 6 bytes, but slicing at byte 2 would split a multi-byte UTF-8 character.
+        assert_eq!(parse_color_string("🔥ab"), None);
+        assert_eq!(parse_color_string("#ééé"), None);
+        // Odd length / wrong length.
+        assert_eq!(parse_color_string("#FFF"), None);
+        assert_eq!(parse_color_string("#FFFFF"), None);
+        // Invalid hex digits with valid length.
+        assert_eq!(parse_color_string("#GGGGGG"), None);
+        assert_eq!(parse_color_string("#FF0000ZZ"), None);
+    }
+
+    #[test]
+    fn test_render_custom_segment_with_non_ascii_color_does_not_panic() {
+        let formatter = PromptFormatter::new("$PWD > ".to_string())
+            .with_style(PromptStyle::Custom)
+            .with_custom_segments(vec![PromptSegmentConfig {
+                content: "seg".to_string(),
+                fg: Some("🔥ab".to_string()),
+                bg: Some("ééé".to_string()),
+                bold: false,
+                condition: None,
+            }]);
+        let segments = formatter.render_segments(Path::new("/tmp"), None, &[]);
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].fg, egui::Color32::from_rgb(200, 200, 220));
+        assert_eq!(segments[0].bg, None);
     }
 
     #[test]
