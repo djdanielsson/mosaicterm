@@ -1261,7 +1261,7 @@ mod tests {
     fn test_csi_cancelled_by_can_and_sub() {
         let mut processor = OutputProcessor::new();
 
-        for cancel in [b'\x18', b'\x1a'] {
+        for cancel in *b"\x18\x1a" {
             let mut data = b"\x1b[31".to_vec();
             data.push(cancel);
             data.extend_from_slice(b"ok\n");
