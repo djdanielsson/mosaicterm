@@ -11,6 +11,21 @@ use chrono::{DateTime, Utc};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 
+/// Maximum bytes retained for a single partially-built output line.
+///
+/// Display code truncates lines much earlier; this cap protects the processor
+/// itself from unbounded growth when output arrives without newlines.
+pub const MAX_CURRENT_LINE_BYTES: usize = 64 * 1024;
+
+/// Maximum number of ANSI codes retained for a single output line.
+pub const MAX_ANSI_CODES_PER_LINE: usize = 1024;
+
+/// Maximum bytes buffered for an in-progress escape sequence.
+pub const MAX_ESCAPE_SEQUENCE_BYTES: usize = 4096;
+
+/// Marker appended to a line when its accumulated text was truncated.
+pub const TRUNCATION_MARKER: &str = "... [truncated]";
+
 /// Tracks what kind of escape sequence we are accumulating.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum EscapeState {
@@ -20,6 +35,8 @@ enum EscapeState {
     Escape,
     /// Inside a CSI sequence: ESC [ ... (terminated by an ASCII letter).
     Csi,
+    /// Inside an oversized CSI sequence; ignore bytes until its final byte.
+    CsiDiscard,
     /// Inside an OSC sequence: ESC ] ... (terminated by BEL or ST).
     Osc,
     /// Saw ESC inside an OSC sequence (possible ST = ESC \).
@@ -44,6 +61,8 @@ pub struct OutputProcessor {
     processed_lines: VecDeque<OutputLine>,
     /// Current line being built
     current_line: String,
+    /// Whether `current_line` hit its size cap and was truncated
+    current_line_truncated: bool,
     incomplete_utf8: Vec<u8>,
     pending_carriage_return: bool,
     /// Current ANSI codes for the line
@@ -87,6 +106,7 @@ impl OutputProcessor {
             raw_buffer: Vec::new(),
             processed_lines: VecDeque::new(),
             current_line: String::new(),
+            current_line_truncated: false,
             incomplete_utf8: Vec::new(),
             pending_carriage_return: false,
             current_ansi_codes: Vec::new(),
@@ -181,6 +201,7 @@ impl OutputProcessor {
             let ch = chars[i];
             if std::mem::take(&mut self.pending_carriage_return) && ch != '\n' {
                 self.current_line.clear();
+                self.current_line_truncated = false;
                 self.current_ansi_codes.clear();
             }
 
@@ -195,7 +216,7 @@ impl OutputProcessor {
                     '\n' => self.emit_line(timestamp, stream_type)?,
                     '\r' => self.pending_carriage_return = true,
                     '\x07' => {} // BEL outside of escape — ignore
-                    _ => self.current_line.push(ch),
+                    _ => self.push_current_line_char(ch),
                 },
 
                 // ----- Saw ESC, decide which family -----
@@ -235,17 +256,39 @@ impl OutputProcessor {
 
                 // ----- CSI sequence: ESC [ params letter -----
                 EscapeState::Csi => {
-                    self.escape_buf.push(ch);
-                    if ch.is_ascii_alphabetic() || ch == '@' || ch == '`' {
-                        let seq = std::mem::take(&mut self.escape_buf);
-                        let text_pos = self.current_line.len();
-                        if let Ok(parsed) = self.ansi_parser.parse(&seq) {
-                            for code in &parsed.ansi_codes {
-                                let mut c = code.clone();
-                                c.position = text_pos;
-                                self.current_ansi_codes.push(c);
+                    if self.escape_buf.len() + ch.len_utf8() > MAX_ESCAPE_SEQUENCE_BYTES {
+                        // Oversized sequence: discard it and ignore the rest
+                        // until its final byte so it can neither grow the
+                        // buffer nor leak into display text.
+                        self.escape_buf.clear();
+                        self.escape_state = if Self::is_csi_final(ch) {
+                            EscapeState::None
+                        } else {
+                            EscapeState::CsiDiscard
+                        };
+                    } else {
+                        self.escape_buf.push(ch);
+                        if Self::is_csi_final(ch) {
+                            let seq = std::mem::take(&mut self.escape_buf);
+                            let text_pos = self.current_line.len();
+                            if let Ok(parsed) = self.ansi_parser.parse(&seq) {
+                                for code in &parsed.ansi_codes {
+                                    if self.current_ansi_codes.len() >= MAX_ANSI_CODES_PER_LINE {
+                                        break;
+                                    }
+                                    let mut c = code.clone();
+                                    c.position = text_pos;
+                                    self.current_ansi_codes.push(c);
+                                }
                             }
+                            self.escape_state = EscapeState::None;
                         }
+                    }
+                }
+
+                // ----- Oversized CSI: ignore until final byte -----
+                EscapeState::CsiDiscard => {
+                    if Self::is_csi_final(ch) || ch == '\x18' || ch == '\x1a' {
                         self.escape_state = EscapeState::None;
                     }
                 }
@@ -297,7 +340,7 @@ impl OutputProcessor {
                         self.escape_state = EscapeState::None;
                     }
                     _ => {
-                        if self.escape_buf.len() < 4096 {
+                        if self.escape_buf.len() + ch.len_utf8() <= MAX_ESCAPE_SEQUENCE_BYTES {
                             self.escape_buf.push(ch);
                         }
                     }
@@ -321,6 +364,34 @@ impl OutputProcessor {
         Ok(())
     }
 
+    fn is_csi_final(ch: char) -> bool {
+        ch.is_ascii_alphabetic() || ch == '@' || ch == '`'
+    }
+
+    /// Append one character to the current line while enforcing
+    /// [`MAX_CURRENT_LINE_BYTES`], preserving UTF-8 boundaries and leaving a
+    /// visible truncation marker.
+    fn push_current_line_char(&mut self, ch: char) {
+        if self.current_line_truncated {
+            return;
+        }
+        if self.current_line.len() + ch.len_utf8() <= MAX_CURRENT_LINE_BYTES {
+            self.current_line.push(ch);
+            return;
+        }
+        self.current_line_truncated = true;
+        let limit = MAX_CURRENT_LINE_BYTES.saturating_sub(TRUNCATION_MARKER.len());
+        let boundary = self.current_line.floor_char_boundary(limit);
+        self.current_line.truncate(boundary);
+        self.current_line.push_str(TRUNCATION_MARKER);
+    }
+
+    fn push_current_line_str(&mut self, text: &str) {
+        for ch in text.chars() {
+            self.push_current_line_char(ch);
+        }
+    }
+
     /// Finish the current line and push it into `processed_lines`.
     ///
     /// Any residual CSI sequences that were not fully consumed by the state
@@ -340,7 +411,12 @@ impl OutputProcessor {
                 });
 
             let mut codes = std::mem::take(&mut self.current_ansi_codes);
-            codes.extend(parsed.ansi_codes);
+            for code in parsed.ansi_codes {
+                if codes.len() >= MAX_ANSI_CODES_PER_LINE {
+                    break;
+                }
+                codes.push(code);
+            }
 
             let text = if parsed.clean_text.is_empty() && self.current_line.is_empty() {
                 String::new()
@@ -357,6 +433,7 @@ impl OutputProcessor {
         }
 
         self.current_line.clear();
+        self.current_line_truncated = false;
         self.current_ansi_codes.clear();
     }
 
@@ -374,9 +451,9 @@ impl OutputProcessor {
 
         self.pending_carriage_return = false;
         if !self.incomplete_utf8.is_empty() {
-            self.current_line
-                .push_str(&String::from_utf8_lossy(&self.incomplete_utf8));
+            let trailing = String::from_utf8_lossy(&self.incomplete_utf8).into_owned();
             self.incomplete_utf8.clear();
+            self.push_current_line_str(&trailing);
         }
 
         // Use the same merge/emit path as newline-terminated lines so tracked
@@ -415,11 +492,17 @@ impl OutputProcessor {
         self.processed_lines.len()
     }
 
+    /// Whether the currently buffered partial line was truncated.
+    pub fn current_line_truncated(&self) -> bool {
+        self.current_line_truncated
+    }
+
     /// Clear all buffers
     pub fn clear(&mut self) {
         self.raw_buffer.clear();
         self.processed_lines.clear();
         self.current_line.clear();
+        self.current_line_truncated = false;
         self.incomplete_utf8.clear();
         self.pending_carriage_return = false;
         self.current_ansi_codes.clear();
@@ -435,6 +518,8 @@ impl OutputProcessor {
             processed_lines: self.processed_lines.len(),
             current_line_length: self.current_line.len(),
             ansi_codes_count: self.current_ansi_codes.len(),
+            escape_buffer_size: self.escape_buf.len(),
+            current_line_truncated: self.current_line_truncated,
         }
     }
 }
@@ -450,6 +535,10 @@ pub struct BufferStats {
     pub current_line_length: usize,
     /// Number of ANSI codes in current line
     pub ansi_codes_count: usize,
+    /// Size of the in-progress escape sequence buffer in bytes
+    pub escape_buffer_size: usize,
+    /// Whether the current line was truncated at the size cap
+    pub current_line_truncated: bool,
 }
 
 /// Output segmentation utilities
@@ -1045,5 +1134,112 @@ mod tests {
         let lines = processor.process_chunk(chunk).unwrap();
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "ab");
+    }
+
+    #[test]
+    fn test_huge_partial_line_is_bounded_and_marked_truncated() {
+        let mut processor = OutputProcessor::new();
+        let data = vec![b'x'; MAX_CURRENT_LINE_BYTES * 3];
+
+        let lines = processor
+            .process_chunk(OutputChunk {
+                data,
+                timestamp: Utc::now(),
+                stream_type: StreamType::Stdout,
+                is_complete: false,
+            })
+            .unwrap();
+        assert!(lines.is_empty());
+
+        let stats = processor.buffer_stats();
+        assert!(stats.current_line_length <= MAX_CURRENT_LINE_BYTES);
+        assert!(stats.current_line_truncated);
+
+        let lines = processor.flush_lines();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].text.ends_with(TRUNCATION_MARKER));
+        assert!(lines[0].text.len() <= MAX_CURRENT_LINE_BYTES);
+    }
+
+    #[test]
+    fn test_huge_partial_line_truncation_respects_utf8_boundaries() {
+        let mut processor = OutputProcessor::new();
+        let data = "é".repeat(MAX_CURRENT_LINE_BYTES);
+
+        processor
+            .process_chunk(OutputChunk {
+                data: data.into_bytes(),
+                timestamp: Utc::now(),
+                stream_type: StreamType::Stdout,
+                is_complete: false,
+            })
+            .unwrap();
+
+        let stats = processor.buffer_stats();
+        assert!(stats.current_line_length <= MAX_CURRENT_LINE_BYTES);
+        assert!(stats.current_line_truncated);
+
+        let lines = processor.flush_lines();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].text.ends_with(TRUNCATION_MARKER));
+        assert!(lines[0].text.len() <= MAX_CURRENT_LINE_BYTES);
+    }
+
+    #[test]
+    fn test_repeated_sgr_codes_are_bounded() {
+        let mut processor = OutputProcessor::new();
+        let mut data = Vec::new();
+        for _ in 0..MAX_ANSI_CODES_PER_LINE * 3 {
+            data.extend_from_slice(b"\x1b[31m");
+        }
+        data.push(b'x');
+        data.push(b'\n');
+
+        let lines = processor
+            .process_chunk(OutputChunk {
+                data,
+                timestamp: Utc::now(),
+                stream_type: StreamType::Stdout,
+                is_complete: false,
+            })
+            .unwrap();
+
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "x");
+        assert!(processor.buffer_stats().ansi_codes_count <= MAX_ANSI_CODES_PER_LINE);
+        assert!(lines[0].ansi_codes.len() <= MAX_ANSI_CODES_PER_LINE);
+    }
+
+    #[test]
+    fn test_unterminated_oversized_csi_is_discarded_and_bounded() {
+        let mut processor = OutputProcessor::new();
+        let mut data = b"\x1b[".to_vec();
+        data.extend(vec![b'0'; MAX_ESCAPE_SEQUENCE_BYTES * 4]);
+
+        let lines = processor
+            .process_chunk(OutputChunk {
+                data,
+                timestamp: Utc::now(),
+                stream_type: StreamType::Stdout,
+                is_complete: false,
+            })
+            .unwrap();
+        assert!(lines.is_empty());
+
+        let stats = processor.buffer_stats();
+        assert!(stats.escape_buffer_size <= MAX_ESCAPE_SEQUENCE_BYTES);
+        assert_eq!(stats.current_line_length, 0);
+
+        // A final byte after the oversized sequence ends it without leaking.
+        let lines = processor
+            .process_chunk(OutputChunk {
+                data: b"mclean\n".to_vec(),
+                timestamp: Utc::now(),
+                stream_type: StreamType::Stdout,
+                is_complete: false,
+            })
+            .unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "clean");
     }
 }
