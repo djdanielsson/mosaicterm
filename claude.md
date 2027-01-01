@@ -2,9 +2,9 @@
 
 ## Project Overview
 
-MosaicTerm is a Rust GUI terminal emulator inspired by Warp. Commands and their outputs are grouped into discrete, scrollable "blocks" with a permanently pinned input prompt at the bottom. It runs zsh (with Oh My Zsh, plugins, themes, completions, fzf, etc.) inside a PTY and renders the UI with egui/eframe.
+MosaicTerm is a Rust GUI terminal emulator inspired by Warp. Commands and their outputs are grouped into discrete, scrollable "blocks" with a permanently pinned input prompt at the bottom. It runs zsh (with Oh My Zsh, plugins, themes, completions, fzf, etc.) inside a PTY and renders the UI with Rune.
 
-- **Language**: Rust (stable, 1.95+)
+- **Language**: Rust (stable, 1.99 or newer)
 - **Version**: 0.5.1
 - **License**: MIT
 - **Platforms**: macOS (primary), Linux, Windows
@@ -22,8 +22,13 @@ MosaicTerm is a Rust GUI terminal emulator inspired by Warp. Commands and their 
 ```
 src/
 ├── app/              # Application logic, UI rendering, input handling
-│   ├── mod.rs        # Core app struct, update loop, rendering, native menu bar,
-│   │                 # system font loading, notifications, icon discovery
+│   ├── mod.rs           # App state, PTY polling, command lifecycle
+│   ├── view.rs          # Rune host, panes, dialogs and keyboard routing
+│   ├── blocks.rs        # Scrollable blocks, ANSI spans and copy actions
+│   ├── command_input.rs # Rune editor, ghost completion and history search
+│   ├── fullscreen.rs    # Rune terminal grid, key sequences and PTY sizing
+│   ├── auth.rs          # Masked SSH response dialog
+│   ├── settings.rs      # Live config updates and font registration
 │   ├── input.rs      # Keyboard shortcuts, pane management
 │   ├── prompt.rs     # Prompt building (segments with colors), bounded layout
 │   ├── context.rs    # Git status + environment context detection
@@ -56,24 +61,14 @@ src/
 │   ├── mod.rs        # Terminal struct (state, working dir, PTY handle)
 │   ├── ansi_parser.rs # ANSI escape code parser
 │   ├── osc.rs        # OSC 7/133/7501 event parser
+│   ├── tui.rs           # Terminal screen model and streaming VTE parser
+│   ├── ghostty.rs       # Optional libghostty-vt binding
+│   ├── ssh_prompt.rs    # SSH authentication prompt detection
 │   ├── program_status.rs # OSC 7501 program activity records
 │   ├── input.rs      # Terminal input handling
 │   ├── output.rs     # Terminal output processing
 │   ├── prompt.rs     # Terminal prompt detection
 │   └── state.rs      # Terminal state management
-├── ui/
-│   ├── mod.rs        # LayoutManager, breakpoints
-│   ├── colors.rs     # UiColors (egui color provider from theme)
-│   ├── text.rs       # AnsiTextRenderer
-│   ├── input.rs      # InputPrompt, InputConfig
-│   ├── blocks.rs     # CommandBlocks component
-│   ├── completion_popup.rs # Tab completion popup
-│   ├── scroll.rs     # Scrollable history
-│   ├── metrics.rs    # Performance metrics (render_with_ctx)
-│   ├── ssh_prompt_overlay.rs
-│   ├── tui_overlay.rs   # Fullscreen TUI overlay (grace period, alt screen tracking)
-│   ├── ghostty_overlay.rs # Optional libghostty-vt engine binding
-│   └── viewport.rs   # Viewport management
 ├── models/
 │   ├── mod.rs
 │   ├── config.rs     # Serde config structs (PromptStyle, PromptConfig, etc.)
@@ -105,17 +100,16 @@ src/
 
 | Crate | Purpose |
 |-------|---------|
-| `eframe` 0.38 | GUI framework (re-exports `egui`, glow + clipboard) |
+| `rune` (pinned Git revision) | Retained views, GPU rendering, text editing and windowing |
 | `portable-pty` 0.9 | Cross-platform PTY |
 | `vte` 0.15 | Terminal escape code parsing |
 | `tokio` 1.51 | Async runtime |
 | `serde` + `toml` | Configuration (TOML/JSON) |
-| `git2` 0.21 | Git status detection |
-| `libloading` 0.8 | Optional libghostty-vt loading |
+| `git2` 0.22 | Git status detection |
+| `libloading` 0.9 | Optional libghostty-vt loading |
 | `chrono` | Timestamps |
 | `tracing` | Structured logging |
 | `notify` | File watching |
-| `cocoa` 0.27 | macOS native menu bar (macOS only) |
 | `objc` 0.2 | Objective-C FFI for macOS APIs (macOS only) |
 
 ## Key Concepts
@@ -124,7 +118,7 @@ src/
 Each command execution creates a `CommandBlock` containing the command text, output lines (with ANSI codes), timestamp, status (`Pending` → `Running` → `Completed`/`Failed`), and working directory.
 
 ### PTY Management
-`PtyManager` (async, `Arc`-wrapped) manages PTY processes. Each terminal gets a `PtyHandle`. Reader/writer threads communicate via `tokio::mpsc` channels. Output is polled in the UI update loop.
+`PtyManager` (async, `Arc`-wrapped) manages PTY processes. Each terminal gets a `PtyHandle`. Reader/writer threads communicate via `tokio::mpsc` channels. Rune polls the output channels at intervals that shorten while a program is active.
 
 ### Prompt System
 Six configurable styles: Classic, Minimal, Powerline, Starship, OhMyZsh, Custom. Entry point: `build_prompt_segments()` in `src/app/prompt.rs` returns `Vec<PromptSegment>` with per-segment fg/bg/bold colors. Style dispatch happens in `PromptFormatter::render_segments()` in `src/config/prompt.rs`. Template variables: `$USER`, `$HOSTNAME`, `$PWD`, `$GIT_BRANCH`, `$GIT_STATUS`, `$VENV`, `$NODE_VERSION`, `$RUBY_VERSION`, `$DOCKER`, `$KUBE`.
@@ -133,7 +127,7 @@ Six configurable styles: Classic, Minimal, Powerline, Starship, OhMyZsh, Custom.
 `ContextDetector` identifies active environments from env vars and project marker files. Detected contexts: Python venv/conda, Node.js nvm, Ruby rbenv/rvm, Go, Rust, Java, Docker, Kubernetes, AWS, Terraform, mise/asdf. Rust/Go/Java are project-aware (only shown when `Cargo.toml`/`go.mod`/`pom.xml` exist in the directory tree).
 
 ### TUI Overlay
-Interactive terminal apps (vim, top, htop, etc.) run in a fullscreen overlay using a `ScreenBuffer` with VTE parser. Supports alternate screen buffer detection, Ctrl key combinations, and double-Escape to close. An 800ms grace period (`in_grace_period()`) after activation prevents shell startup noise from triggering false exits. The overlay tracks `saw_alt_screen_enter` so exit sequences are only processed if an enter sequence was observed first.
+Interactive terminal apps (vim, top, htop, etc.) run in a fullscreen overlay using a `ScreenBuffer` with VTE parser. Supports alternate screen buffer detection, Ctrl key combinations, and double-Escape to close. The PTY event parser recognizes paired alternate-screen sequences across reads, and the screen model tracks cursor and paste modes.
 
 ### Tool Integrations
 - **fzf**: If installed, used as backend for tab completion and Ctrl+R history search via `fzf --filter`.
@@ -144,7 +138,7 @@ Interactive terminal apps (vim, top, htop, etc.) run in a fullscreen overlay usi
 Inline dimmed suggestion appears after cursor as you type. Press Tab or Right arrow (at end of input) to accept.
 
 ### Native macOS Menu Bar
-On macOS, `setup_native_menu_bar()` uses `cocoa`/`objc` to add items to the native app menu: "About MosaicTerm" and a "Dev" menu with "Performance Metrics" and "Startup Log". Menu actions set `AtomicBool` flags (`NATIVE_MENU_ABOUT`, `NATIVE_MENU_DEV`, `NATIVE_MENU_PERF`) which are polled in the egui `update()` loop. On non-macOS platforms, keyboard shortcuts provide fallbacks (Ctrl+Shift+A, Ctrl+Shift+D).
+Rune adds About MosaicTerm to the native macOS app menu and Performance Metrics and Developer Information to its Dev menu. The corresponding shortcuts are Ctrl+Shift+A, Ctrl+Shift+P and Ctrl+Alt+Shift+D.
 
 ### System Notifications
 `send_system_notification` spawns a background thread calling `send_system_notification_sync`. On macOS: tries `terminal-notifier` with the app icon first, falls back to `osascript`. On Linux: `notify-send`. `find_app_icon_path` resolves `icon.png` relative to the executable (up to 3 parent directories). Notifications are sent for: font-not-found warnings at startup, and long-running commands (≥10s) completing while the window is unfocused.
@@ -183,7 +177,7 @@ persistence = false
 auto_restore = false
 ```
 
-Env vars: `MOSAICTERM_CONFIG` (config path override), `MOSAICTERM_DEBUG`, `RUST_LOG` (log level), `MOSAICTERM_FORCE_X11`, `MOSAICTERM_GHOSTTY_VT`.
+Env vars: `MOSAICTERM_CONFIG` (config path override), `MOSAICTERM_DEBUG`, `RUST_LOG` (log level), `RUNE_UNIX_BACKEND=x11`, `MOSAICTERM_GHOSTTY_VT`.
 
 See `docs/CONFIGURATION.md` for the complete reference with all options.
 
@@ -212,7 +206,7 @@ tests/
 
 ## Threading Model
 
-- **Main thread**: egui rendering loop (~60 FPS), input handling, state updates, polls AtomicBool flags from native menu
+- **Main thread**: Rune event loop, input handling, state updates and view commits
 - **PTY reader thread**: Reads PTY output via tokio channel, sends to main thread
 - **PTY writer thread**: Receives input from main thread, writes to PTY stdin
 - **Notification threads**: Background threads for system notifications (spawned per notification, non-blocking)
@@ -236,12 +230,12 @@ tests/
 
 ## Key Design Decisions
 
-- **egui immediate mode** — No retained state for UI widgets; re-render every frame
+- **Rune keyed views** hold editor focus and scroll positions across commits. PTY and config updates invalidate the view.
 - **Block-on for async** — Uses `futures::executor::block_on` in the UI thread for PTY operations (acceptable because reads are non-blocking `try_read`)
 - **Two Config structs** — `src/models/config.rs` (serde serialization) and `src/config/mod.rs` (runtime with theme application). Both must stay in sync.
-- **System font loading** — `find_system_font` recursively searches OS font directories and tries `fc-list` on Linux. Default font: **JetBrains Mono**. Falls back to egui's built-in monospace if not found. For Powerline/Nerd Font glyphs, users should install and configure a Nerd Font.
-- **Native macOS menu** — `setup_native_menu_bar()` uses `cocoa`/`objc` FFI. Action handlers set `AtomicBool` flags polled by the main thread in `update()`. This avoids cross-thread UI mutation.
-- **Icon resolution** — `find_icon_path` (main.rs) and `find_app_icon_path` (app/mod.rs) search relative to the executable (up to 3 parent dirs) plus standard paths.
+- **System font loading** — `find_system_font` recursively searches OS font directories and tries `fc-list` on Linux. Default font: **JetBrains Mono**. Rune uses the bundled IBM Plex Mono font when the configured family is missing. For Powerline/Nerd Font glyphs, users should install and configure a Nerd Font.
+- **Native macOS menus** use Rune menu items with handlers that update the app state.
+- **Notification icon** discovery uses `find_app_icon_path` in `src/app/mod.rs`.
 - **Platform abstraction** — PTY code uses `portable-pty` for cross-platform support; platform-specific code isolated in `src/platform/`
 
 ## Common Patterns

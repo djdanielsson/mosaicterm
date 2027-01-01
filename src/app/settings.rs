@@ -2,16 +2,70 @@
 
 use std::sync::mpsc::{self, Receiver};
 
-use mosaicterm::config::{prompt::PromptFormatter, watcher::ConfigWatcher, Config};
-use rune::{Latest, TextStyle, Tx, Waker};
+use mosaicterm::config::{prompt::PromptFormatter, watcher::ConfigWatcher, Config, KeyBindings};
+use rune::{Chord, KeyEvent, Latest, TextStyle, Tx, Waker};
 
 use super::blocks::mono;
 use super::{find_system_font, send_system_notification, MosaicTermApp};
+
+pub(super) const FALLBACK_MONO: &str = "IBM Plex Mono";
+pub(super) const MONO_FONT: &[u8] = include_bytes!("../../assets/fonts/IBMPlexMono-Regular.ttf");
 
 #[derive(Default)]
 pub(super) struct Settings {
     updates: Option<Receiver<Config>>,
     font: Latest<(String, Option<Vec<u8>>)>,
+    shortcuts: Vec<(Shortcut, Chord)>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Shortcut {
+    Interrupt,
+    Copy,
+    Paste,
+    Split,
+    Close,
+    Next,
+    Previous,
+    Clear,
+    Quit,
+}
+
+impl Settings {
+    pub(super) fn set_shortcuts(&mut self, config: &KeyBindings) {
+        self.shortcuts = [
+            ("interrupt", Shortcut::Interrupt),
+            ("copy", Shortcut::Copy),
+            ("paste", Shortcut::Paste),
+            ("new_tab", Shortcut::Split),
+            ("close_tab", Shortcut::Close),
+            ("next_tab", Shortcut::Next),
+            ("prev_tab", Shortcut::Previous),
+            ("clear", Shortcut::Clear),
+            ("quit", Shortcut::Quit),
+        ]
+        .into_iter()
+        .filter_map(|(name, action)| {
+            let binding = config
+                .bindings
+                .get(name)
+                .filter(|binding| binding.enabled)?;
+            match Chord::parse(&binding.key) {
+                Ok(chord) => Some((action, chord)),
+                Err(error) => {
+                    tracing::warn!("Invalid key binding {name}: {error}");
+                    None
+                }
+            }
+        })
+        .collect();
+    }
+
+    pub(super) fn shortcut(&self, event: &KeyEvent, tx: &Tx) -> Option<Shortcut> {
+        self.shortcuts
+            .iter()
+            .find_map(|(action, chord)| chord.matches_tx(event, tx).then_some(*action))
+    }
 }
 
 impl MosaicTermApp {
@@ -66,6 +120,7 @@ impl MosaicTermApp {
             match self.runtime_config.set_config(next) {
                 Ok(()) => {
                     let config = self.runtime_config.config();
+                    self.settings.set_shortcuts(&config.key_bindings);
                     self.prompt_formatter =
                         PromptFormatter::new(config.terminal.prompt_format.clone())
                             .with_style(config.prompt.style.clone())
@@ -88,12 +143,12 @@ impl MosaicTermApp {
             let family = data.and_then(|bytes| tx.add_font(bytes).into_iter().next());
             if let Some(family) = family {
                 self.startup_messages.push(format!("Loaded font {family}"));
-                tx.set_font_families("Inter", family);
+                tx.set_font_families("Inter", format!("{family}, {FALLBACK_MONO}"));
             } else {
-                let message = format!("Font {name} unavailable. Using system monospace");
+                let message = format!("Font {name} unavailable. Using {FALLBACK_MONO}");
                 send_system_notification("MosaicTerm", &message);
                 self.startup_messages.push(message);
-                tx.set_font_families("Inter", "ui-monospace");
+                tx.set_font_families("Inter", FALLBACK_MONO);
             }
             self.theme_revision = self.theme_revision.wrapping_add(1);
             changed = true;

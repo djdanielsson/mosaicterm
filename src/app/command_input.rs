@@ -153,6 +153,18 @@ impl MosaicTermApp {
         !self.pane.input.edit.selected().is_empty()
     }
 
+    pub(super) fn selected_command_text(&self) -> Option<String> {
+        let selected = self.pane.input.edit.selected();
+        (!selected.is_empty()).then(|| selected.to_owned())
+    }
+
+    pub(super) fn paste_command(&mut self, text: &str, tx: &mut Tx) {
+        self.pane.input.edit.insert(text);
+        self.pane.input.stop_navigation();
+        self.query_completions();
+        tx.focus_when_shown(COMMAND_INPUT, false);
+    }
+
     pub(super) fn setup_input(&mut self, waker: Waker) {
         self.suggestions.reply.set_waker(waker.clone());
         self.history_search.reply.set_waker(waker);

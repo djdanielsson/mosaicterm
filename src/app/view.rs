@@ -10,6 +10,7 @@ use super::blocks::{color, history, mono};
 use super::command_input::{popups, prompt, COMMAND_INPUT};
 use super::fullscreen::{self, cell_size};
 use super::pane_tree::{Direction, PaneNode, SplitAxis};
+use super::settings::{Shortcut, FALLBACK_MONO, MONO_FONT};
 use super::{MosaicTermApp, PaneSession};
 
 pub(super) fn view(app: &MosaicTermApp, _: &mut Cx<MosaicTermApp>) -> El {
@@ -143,12 +144,9 @@ fn pane_tree(app: &MosaicTermApp, node: &PaneNode, theme: &Theme, font: TextStyl
                     .on_press(move |app: &mut MosaicTermApp| app.activate_pane(&pane_id))
             };
             let pane_id = pane.id.clone();
-            let status =
-                status_bar(state, model, theme).on_press(move |app: &mut MosaicTermApp| {
-                    app.activate_pane(&pane_id);
-                });
             col()
                 .key(format!("pane-{}", pane.id))
+                .on_press_within(move |app: &mut MosaicTermApp| app.activate_pane(&pane_id))
                 .min_h(0.0)
                 .min_w(0.0)
                 .border(
@@ -159,7 +157,7 @@ fn pane_tree(app: &MosaicTermApp, node: &PaneNode, theme: &Theme, font: TextStyl
                         &theme.input.border
                     }),
                 )
-                .child(status)
+                .child(status_bar(state, model, theme))
                 .child(history(app, &pane.id, &model.command_history))
                 .child(editor)
         }
@@ -354,18 +352,61 @@ fn information_panel(app: &MosaicTermApp, theme: &Theme) -> Option<El> {
 }
 
 pub(crate) fn launch(config: RuntimeConfig, size: (f32, f32), args: Vec<String>) {
-    AppSpec {
+    let app = AppSpec {
         min_size: Some((400.0, 300.0)),
+        families: ("Inter", FALLBACK_MONO),
         poll: Some(poll),
         setup: Some(setup),
+        scenes: &[
+            ("preview", super::preview::command_window),
+            ("fullscreen-preview", super::preview::fullscreen),
+        ],
         ..AppSpec::without_init("MosaicTerm", size, view)
     }
     .with_init(move || MosaicTermApp::with_config(config))
+    .add_static_font_with(MONO_FONT, rune::FontFace::default())
     .app_id("mosaicterm")
     .on_key_capture(key)
     .args(args)
-    .on_quit(|app, _| app.shutdown())
-    .run();
+    .on_quit(|app, _| app.shutdown());
+
+    #[cfg(target_os = "macos")]
+    let app = app
+        .menu_item(rune::MenuItem::about(
+            "About MosaicTerm",
+            |app: &mut MosaicTermApp, _| {
+                app.show_about_dialog = true;
+            },
+        ))
+        .menu_item(
+            rune::MenuItem::new("Performance Metrics", |app: &mut MosaicTermApp, _| {
+                app.show_metrics = true;
+            })
+            .menu("Dev"),
+        )
+        .menu_item(
+            rune::MenuItem::new("Developer Information", |app: &mut MosaicTermApp, _| {
+                app.show_dev_panel = true;
+            })
+            .menu("Dev"),
+        );
+
+    #[cfg(any(target_os = "linux", windows))]
+    let app = app.on_window(|handle| {
+        if let Some(window) = handle.native_window() {
+            window.set_window_icon(window_icon());
+        }
+    });
+
+    app.run();
+}
+
+#[cfg(any(target_os = "linux", windows))]
+pub(super) fn window_icon() -> Option<rune_window::window::Icon> {
+    use rune::image::{raster_rgba_contain, ImageLimits};
+    let png = include_bytes!("../../icon.png");
+    let (width, height, rgba) = raster_rgba_contain(png, 128, 128, ImageLimits::default()).ok()?;
+    rune_window::window::Icon::from_rgba(rgba, width, height).ok()
 }
 
 fn setup(app: &mut MosaicTermApp, waker: Waker) {
@@ -456,6 +497,18 @@ pub(super) fn key(app: &mut MosaicTermApp, event: &KeyEvent, tx: &mut Tx) -> boo
     if app.fullscreen() {
         return app.fullscreen_key(event, tx);
     }
+    if !app.history_search.open
+        && app.block_menu.is_none()
+        && !app.show_about_dialog
+        && !app.show_dev_panel
+        && !app.show_metrics
+    {
+        if let Some(action) = app.settings.shortcut(event, tx) {
+            if shortcut(app, action, event, tx) {
+                return true;
+            }
+        }
+    }
     let ctrl = event.mods.ctrl && !event.mods.logo;
     let letter = tx
         .key_base()
@@ -473,16 +526,10 @@ pub(super) fn key(app: &mut MosaicTermApp, event: &KeyEvent, tx: &mut Tx) -> boo
             (Some('d'), _, false) => app.handle_split_right(),
             (Some('e'), _, false) => app.handle_split_down(),
             (Some('w'), _, false) => app.handle_close_pane(),
-            (Some('c'), _, false) if tx.text_selection().is_some() => {
-                if let Some(selection) = tx.text_selection() {
-                    tx.copy(selection.text.clone());
-                }
-            }
             (_, Key::Right, false) => app.handle_navigate_pane(Direction::Right),
             (_, Key::Left, false) => app.handle_navigate_pane(Direction::Left),
             (_, Key::Up, false) => app.handle_navigate_pane(Direction::Up),
             (_, Key::Down, false) => app.handle_navigate_pane(Direction::Down),
-            (_, Key::Tab, false) => app.handle_focus_previous(),
             _ => return false,
         }
         return true;
@@ -492,20 +539,10 @@ pub(super) fn key(app: &mut MosaicTermApp, event: &KeyEvent, tx: &mut Tx) -> boo
     }
     if ctrl && !event.mods.alt {
         match (letter, &event.key) {
-            (Some('c'), _)
-                if app.pane.pending_block.is_some()
-                    && tx.text_selection().is_none()
-                    && !app.input_has_selection() =>
-            {
-                app.handle_interrupt_command()
-            }
             (Some('d'), _) if app.pane.input.text().is_empty() && !app.history_search.open => {
                 app.handle_exit()
             }
             (Some('r'), _) => app.toggle_history(tx),
-            (Some('l'), _) => app.handle_clear_screen(),
-            (Some('q'), _) if !tx.text_focused() => tx.quit(),
-            (_, Key::Tab) => app.handle_focus_next(),
             _ => return scroll_or_input(app, event, tx),
         }
         return true;
@@ -515,6 +552,46 @@ pub(super) fn key(app: &mut MosaicTermApp, event: &KeyEvent, tx: &mut Tx) -> boo
         return true;
     }
     scroll_or_input(app, event, tx)
+}
+
+fn shortcut(app: &mut MosaicTermApp, action: Shortcut, event: &KeyEvent, tx: &mut Tx) -> bool {
+    match action {
+        Shortcut::Interrupt
+            if app.pane.pending_block.is_some()
+                && tx.text_selection().is_none()
+                && !app.input_has_selection() =>
+        {
+            app.handle_interrupt_command()
+        }
+        Shortcut::Copy => {
+            if let Some(selection) = tx.text_selection() {
+                tx.copy(selection.text.clone());
+            } else if let Some(selection) = app.selected_command_text() {
+                tx.copy(selection);
+            } else {
+                return false;
+            }
+        }
+        Shortcut::Paste if !event.is_command('v') || tx.focused() != Some(COMMAND_INPUT) => {
+            tx.read_clipboard(|app: &mut MosaicTermApp, content, tx| {
+                if app.pane.auth_prompt.is_none()
+                    && !app.fullscreen()
+                    && !app.sessions.open
+                    && !app.history_search.open
+                {
+                    app.paste_command(content.text(), tx);
+                }
+            });
+        }
+        Shortcut::Split => app.handle_split_right(),
+        Shortcut::Close if app.pane_tree.pane_count() > 1 => app.handle_close_pane(),
+        Shortcut::Next => app.handle_focus_next(),
+        Shortcut::Previous => app.handle_focus_previous(),
+        Shortcut::Clear => app.handle_clear_screen(),
+        Shortcut::Quit => tx.quit(),
+        _ => return false,
+    }
+    true
 }
 
 fn scroll_or_input(app: &mut MosaicTermApp, event: &KeyEvent, tx: &mut Tx) -> bool {

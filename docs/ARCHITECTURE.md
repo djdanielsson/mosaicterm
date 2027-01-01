@@ -7,21 +7,20 @@
 
 ## Overview
 
-MosaicTerm is a Rust-based GUI terminal emulator that groups commands and their outputs into discrete, scrollable "blocks" with a permanently pinned input block. It runs your shell inside a PTY and renders the UI with egui/eframe. Bash and Zsh sessions receive private shell integration hooks that report command boundaries, exit status, and working directory changes through OSC escape sequences. Optional tmux persistence keeps local and SSH shells alive across app restarts, and an optional libghostty-vt engine can back the fullscreen TUI overlay.
+MosaicTerm is a Rust-based GUI terminal emulator that groups commands and their outputs into discrete, scrollable "blocks" with a permanently pinned input block. It runs your shell inside a PTY and renders the UI with Rune. Bash and Zsh sessions receive private shell integration hooks that report command boundaries, exit status, and working directory changes through OSC escape sequences. Optional tmux persistence keeps local and SSH shells alive across app restarts, and an optional libghostty-vt engine can back the fullscreen TUI overlay.
 
 ### Key Technologies
 
 | Crate | Purpose |
 |-------|---------|
-| `eframe` 0.38 / `egui` | GUI framework (immediate mode; glow + clipboard features) |
+| `rune` (pinned Git revision) | Retained views, GPU rendering, text editing and windowing |
 | `portable-pty` 0.9 | Cross-platform pseudoterminal |
 | `vte` 0.15 | ANSI escape sequence parsing |
 | `tokio` 1.51 | Async runtime and channels |
 | `serde` + `toml` / `serde_json` | Configuration and session layout serialization |
-| `git2` 0.21 | Git status detection |
-| `libloading` 0.8 | Runtime loading of optional libghostty-vt |
+| `git2` 0.22 | Git status detection |
+| `libloading` 0.9 | Runtime loading of optional libghostty-vt |
 | `base64` / `percent-encoding` | OSC 7501 text and OSC 7 path decoding |
-| `cocoa` 0.27 / `objc` 0.2 | macOS native menu bar (macOS only) |
 | `tracing` | Structured logging |
 
 ### Design Goals
@@ -37,14 +36,19 @@ MosaicTerm is a Rust-based GUI terminal emulator that groups commands and their 
 
 ```
 src/
-├── main.rs              # Entry point, CLI args, icon loading, config override
+├── main.rs              # Entry point, CLI args and config override
 ├── lib.rs               # Library exports and module declarations
 ├── error.rs             # Error types and Result aliases
 ├── state_manager.rs     # Sessions, command history, contexts, statistics
 │
 ├── app/                 # Main application
-│   ├── mod.rs           # Core app struct, update loop, rendering, menus,
-│   │                    # notifications, font loading, PTY polling
+│   ├── mod.rs           # App state, PTY polling, command lifecycle
+│   ├── view.rs          # Rune host, panes, dialogs and keyboard routing
+│   ├── blocks.rs        # Scrollable blocks, ANSI spans and copy actions
+│   ├── command_input.rs # Rune editor, ghost completion and history search
+│   ├── fullscreen.rs    # Rune terminal grid, key sequences and PTY sizing
+│   ├── auth.rs          # Masked SSH response dialog
+│   ├── settings.rs      # Live config updates and font registration
 │   ├── input.rs         # Keyboard shortcuts, pane management, EOF/Ctrl+C
 │   ├── prompt.rs        # Prompt building (Vec<PromptSegment>), remote labels
 │   ├── context.rs       # Git status + environment context detection
@@ -60,7 +64,7 @@ src/
 │   ├── theme.rs         # ThemeManager, 3 built-in themes, 5 ANSI presets
 │   ├── shell.rs         # Shell detection and configuration
 │   ├── loader.rs        # Config file discovery, validation, save/load
-│   └── watcher.rs       # Config file watching (not yet wired to live reload)
+│   └── watcher.rs       # Config file watching and validated reload
 │
 ├── session/             # Session persistence
 │   ├── mod.rs           # Session module
@@ -82,6 +86,9 @@ src/
 │   ├── mod.rs           # Terminal struct, session, working directory
 │   ├── ansi_parser.rs   # ANSI escape code parser
 │   ├── osc.rs           # OSC 7/133/7501 event parser
+│   ├── tui.rs           # Terminal screen model and streaming VTE parser
+│   ├── ghostty.rs       # Optional libghostty-vt binding
+│   ├── ssh_prompt.rs    # SSH authentication prompt detection
 │   ├── program_status.rs # Bounded OSC 7501 activity records
 │   ├── input.rs         # Terminal input handling
 │   ├── output.rs        # Output processing, ANSI/OSC state machine, partial lines
@@ -96,20 +103,6 @@ src/
 │   ├── pty_process.rs   # PTY process model
 │   ├── shell_type.rs    # Shell type enum
 │   └── terminal_session.rs # TerminalSession model
-│
-├── ui/                  # UI components
-│   ├── mod.rs           # LayoutManager, breakpoints
-│   ├── colors.rs        # UiColors (egui color provider from theme)
-│   ├── text.rs          # AnsiTextRenderer, output LayoutJob builder
-│   ├── input.rs         # InputPrompt state/widget helpers
-│   ├── blocks.rs        # Reusable CommandBlocks component
-│   ├── completion_popup.rs # Completion popup
-│   ├── scroll.rs        # Scrollable history
-│   ├── metrics.rs       # Performance metrics panel
-│   ├── ssh_prompt_overlay.rs # SSH password/passphrase prompts
-│   ├── tui_overlay.rs   # Fullscreen TUI overlay (vim, top, etc.)
-│   ├── ghostty_overlay.rs # Optional libghostty-vt engine binding
-│   └── viewport.rs      # Viewport management
 │
 ├── ansi.rs              # ANSI escape code types
 ├── commands.rs          # Command parsing utilities
@@ -158,7 +151,7 @@ OutputProcessor parses ANSI/OSC → ready lines + partial line
 CommandBlock updated (live partial line replaced as output arrives)
     │
     ▼
-egui renders blocks in scrollable history; status bar shows program activity
+Rune renders scrollable command blocks and the current program status
     │
     ▼
 OSC 133 D mark reports exit status → finish block + sync cwd/context
@@ -189,7 +182,7 @@ main() → parse CLI args
     │
     └─ Pass to MosaicTermApp::with_config()
         ├─ Build PromptFormatter from prompt config
-        ├─ Build UiColors from [ui.theme]
+        ├─ Resolve theme palette and [ui.theme] overrides
         └─ Apply font settings
 ```
 
@@ -204,12 +197,12 @@ MosaicTerm uses a **hybrid threading model**:
 ```
 ┌──────────────────────────────────────────────────┐
 │                  Main Thread                      │
-│  egui UI loop (~60 FPS when active)              │
+│  Rune event loop and frame commits                 │
 │  - Render UI                                     │
 │  - Handle keyboard/mouse events                  │
 │  - Poll async results and PTY output channels    │
 │  - Parse ANSI/OSC output and update blocks       │
-│  - Request repaints (immediate or 100ms delayed) │
+│  - Schedule PTY polls through Rune timers       │
 └──────────────┬───────────────────────────────────┘
                │ tokio / std channels
     ┌──────────┴──────────┐
@@ -390,13 +383,12 @@ SSH and container/shell commands are detected by `app/commands.rs` and `app/ssh.
 
 | Decision | Rationale |
 |----------|-----------|
-| egui immediate mode | No retained widget state; re-render every frame. Simple and fast. |
+| Rune keyed views | Keep focus, scrolling and selection across commits. Poll results invalidate the view when state changes. |
 | `block_on` for async in UI | Acceptable because PTY reads are non-blocking `try_read` and sends are channel writes |
 | Two Config structs | `models/config.rs` (serde theme/prompt/session models) and `config/mod.rs` (runtime config). Both must stay in sync. |
 | Unbounded output channels | Prevents data loss; bounded would require backpressure. |
 | OSC 133/7/7501 events | Works with real shells and external tools without injecting commands into the PTY stream |
 | tmux control mode | Persistent shells with separate disposable clients; bounded capture on reattach |
-| `AtomicBool` for menu actions | Avoids cross-thread UI mutation on macOS |
 | `portable-pty` | Cross-platform PTY abstraction; platform code in `src/platform/` |
 | System font search | Recursive OS directory search + `fc-list` fallback on Linux. Default: JetBrains Mono. |
 

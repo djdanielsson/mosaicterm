@@ -1,6 +1,6 @@
 //! Main application structure and state management
 //!
-//! This module contains the core `MosaicTermApp` struct that implements the `eframe::App` trait,
+//! This module owns the terminal state passed to Rune,
 //! providing the main GUI application logic. It handles:
 //!
 //! - **UI Rendering:** Command history blocks, input prompt, status bar
@@ -16,7 +16,7 @@
 //!
 //! ## Module Organization
 //!
-//! - `mod.rs` - Core application struct, eframe::App impl, UI rendering, PTY polling
+//! - `mod.rs` - Application state, PTY polling and command lifecycle
 //! - `async_ops.rs` - Background async task loop for terminal init, direct execution
 //! - `commands.rs` - Command detection and classification (TUI, cd, interactive, exit)
 //! - `context.rs` - Environment context detection (venv, conda, nvm) and git info
@@ -70,6 +70,7 @@ mod input;
 #[allow(dead_code)]
 pub mod pane_tree;
 mod persistent;
+mod preview;
 mod prompt;
 mod settings;
 mod ssh;
@@ -91,7 +92,7 @@ use mosaicterm::terminal::{
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
 // Output size limits to prevent memory leaks
 const MAX_OUTPUT_LINES_PER_COMMAND: usize = 10_000;
@@ -578,23 +579,18 @@ impl Default for MosaicTermApp {
 }
 
 impl MosaicTermApp {
-    /// Create a new MosaicTerm application instance
     pub fn new() -> Self {
-        info!("Initializing MosaicTerm application");
-
-        // Create PTY manager (with per-terminal locking for better concurrency)
-        let pty_manager = Arc::new(PtyManager::new());
-
-        // Create terminal factory
-        let terminal_factory = TerminalFactory::new(pty_manager.clone());
-
-        let runtime_config = RuntimeConfig::new().unwrap_or_else(|e| {
-            error!("Failed to create runtime config: {}", e);
-            warn!("Using minimal default configuration to continue");
-
-            // Create a minimal working config instead of panicking
+        let config = RuntimeConfig::new().unwrap_or_else(|error| {
+            warn!("Could not load configuration: {error}. Using defaults");
             RuntimeConfig::new_minimal()
         });
+        Self::with_config(config)
+    }
+
+    /// Create an application using the configuration already resolved by the launcher.
+    pub fn with_config(runtime_config: RuntimeConfig) -> Self {
+        let pty_manager = Arc::new(PtyManager::new());
+        let terminal_factory = TerminalFactory::new(pty_manager.clone());
 
         // Create prompt formatter from config with style and custom segments
         let prompt_format = runtime_config.config().terminal.prompt_format.clone();
@@ -609,7 +605,7 @@ impl MosaicTermApp {
             .with_custom_segments(prompt_segments);
 
         // Create input prompt with initial prompt rendering
-        let working_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+        let working_dir = Self::initial_working_dir(&runtime_config.config().terminal);
         let initial_prompt = prompt_formatter.render(&working_dir);
         info!("Initial prompt rendered as: '{}'", initial_prompt);
 
@@ -669,6 +665,9 @@ impl MosaicTermApp {
             tool_availability.eza
         );
 
+        let mut settings = settings::Settings::default();
+        settings.set_shortcuts(&runtime_config.config().key_bindings);
+
         Self {
             state_manager,
             pane: PaneSession {
@@ -685,7 +684,7 @@ impl MosaicTermApp {
                 error!("Failed to create history manager: {}", e);
                 mosaicterm::history::HistoryManager::default()
             }),
-            settings: settings::Settings::default(),
+            settings,
             theme_revision: 0,
             next_stats: 0.0,
             block_menu: None,
@@ -706,17 +705,6 @@ impl MosaicTermApp {
             last_tui_escape: None,
             next_tick: 0.0,
         }
-    }
-
-    /// Create application with runtime configuration
-    pub fn with_config(runtime_config: RuntimeConfig) -> Self {
-        let mut app = Self::new();
-        app.prompt_formatter =
-            PromptFormatter::new(runtime_config.config().terminal.prompt_format.clone())
-                .with_style(runtime_config.config().prompt.style.clone())
-                .with_custom_segments(runtime_config.config().prompt.segments.clone());
-        app.runtime_config = runtime_config;
-        app
     }
 
     fn initial_working_dir(config: &TerminalConfig) -> PathBuf {
@@ -1130,7 +1118,7 @@ impl MosaicTermApp {
 impl MosaicTermApp {
     fn activate_pane(&mut self, id: &str) {
         let previous = self.pane_tree.active_id().to_string();
-        if id != previous {
+        if id != previous && self.pane_tree.find_pane(id).is_some() {
             self.pane_tree.set_active(id);
             self.switch_pane_session(&previous);
         }
@@ -2598,3 +2586,6 @@ mod tests {
         executor::block_on(app.pane.terminal.take().unwrap().close());
     }
 }
+
+#[cfg(test)]
+mod view_tests;

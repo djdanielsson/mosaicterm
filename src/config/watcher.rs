@@ -231,6 +231,43 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn atomic_config_save_reloads_palette_and_leaves_bad_edits_unapplied() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let replacement = dir.path().join("replacement.toml");
+        std::fs::write(&path, "[ui]\nfont_size = 12\n").unwrap();
+        let initial = super::super::loader::ConfigLoader::read_path(&path).unwrap();
+        let mut watcher = ConfigWatcher::new(path, initial).unwrap();
+
+        std::fs::write(
+            &replacement,
+            "[ui]\ntheme_name = \"default-light\"\nansi_preset = \"nord\"\nfont_size = 19\n[ui.theme.ansi]\nred = \"#ff0000\"\n",
+        ).unwrap();
+        std::fs::rename(&replacement, &watcher.config_path).unwrap();
+        let start = std::time::Instant::now();
+        let config = loop {
+            if let Some(config) = watcher.check_and_reload().unwrap() {
+                break config;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "config update timed out"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(config.ui.font_size, 19);
+        assert_ne!(
+            config.ui.theme.background,
+            Config::default().ui.theme.background
+        );
+        assert_eq!(config.ui.theme.ansi.red.to_rgba8(), (255, 0, 0, 255));
+        std::fs::write(&watcher.config_path, "[ui]\nfont_size = 0\n").unwrap();
+        assert!(watcher.reload_config().is_err());
+        assert_eq!(watcher.get_config().ui.font_size, 19);
+    }
+
+    #[test]
     fn test_config_watcher_creation() {
         let temp_dir = tempdir().unwrap();
         let config_path = temp_dir.path().join("test_config.toml");

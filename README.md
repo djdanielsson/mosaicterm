@@ -1,10 +1,10 @@
 # MosaicTerm
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/djdanielsson/mosaicterm/blob/main/LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.95%2B-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.99%2B-orange.svg)](https://www.rust-lang.org/)
 [![CI](https://github.com/djdanielsson/mosaicterm/actions/workflows/ci.yml/badge.svg)](https://github.com/djdanielsson/mosaicterm/actions/workflows/ci.yml)
 
-A modern terminal emulator that groups commands and their outputs into discrete, scrollable blocks. Built in Rust with [egui](https://github.com/emilk/egui).
+A modern terminal emulator that groups commands and their outputs into discrete, scrollable blocks. Built in Rust with [Rune](https://github.com/anomalyco/rune).
 
 ![MosaicTerm](docs/assets/screenshots/main.png)
 
@@ -32,7 +32,7 @@ cd mosaicterm
 cargo run --release
 ```
 
-Requires Rust 1.95+. See the [Quick Start Guide](docs/QUICKSTART.md) for platform-specific install instructions, or browse the [documentation site](https://djdanielsson.github.io/mosaicterm/).
+Requires Rust 1.99 or newer. See the [Quick Start Guide](docs/QUICKSTART.md) for platform-specific install instructions, or browse the [documentation site](https://djdanielsson.github.io/mosaicterm/).
 
 ## Configuration
 
@@ -52,7 +52,7 @@ persistence = false
 auto_restore = false
 ```
 
-See the [Configuration Reference](docs/CONFIGURATION.md) for every option, and [Terminal Backends](docs/TERMINAL_BACKENDS.md) for tmux persistence and experimental backends.
+MosaicTerm watches the loaded configuration file and applies visual settings and prompt changes while it runs. See the [Configuration Reference](docs/CONFIGURATION.md) for every option, and [Terminal Backends](docs/TERMINAL_BACKENDS.md) for tmux persistence and experimental backends.
 
 ## Keyboard Shortcuts
 
@@ -73,6 +73,8 @@ See the [Configuration Reference](docs/CONFIGURATION.md) for every option, and [
 | `Ctrl+Shift+E` | Split pane down |
 | `Ctrl+Shift+W` | Close pane |
 | `Ctrl+Shift+Arrows` | Navigate panes |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Focus the next or previous pane |
+| `Ctrl+Shift+P` | Performance metrics |
 | `Double-Escape` | Exit TUI overlay |
 | Right-click block | Copy selection/command/output or rerun command |
 
@@ -92,8 +94,9 @@ See the [Configuration Reference](docs/CONFIGURATION.md) for every option, and [
 ## Linux Notes
 
 - Uses XDG Base Directory for config (`~/.config/mosaicterm/config.toml`)
-- Works with X11 and Wayland. If you hit buffer size errors on Wayland with fractional scaling, run with `WINIT_UNIX_BACKEND=x11 mosaicterm` or `MOSAICTERM_FORCE_X11=1`
-- Build dependencies: `sudo apt-get install build-essential libssl-dev pkg-config libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libgtk-3-dev`
+- Rune supports Wayland and X11. Set `RUNE_UNIX_BACKEND=x11` to select X11 explicitly.
+- Native windows use runtime libraries such as `libxkbcommon0` and `libwayland-client0` on Debian and Ubuntu. X11 keyboard support uses `libxkbcommon-x11-0`. For software Vulkan, install `mesa-vulkan-drivers`.
+- Building and running the headless tools requires a Rust toolchain and standard C build tools. The Rune window backend loads display libraries at runtime.
 
 ## Development
 
@@ -104,6 +107,15 @@ cargo clippy             # Lint
 cargo fmt                # Format
 cargo run --release      # Release build + run
 ```
+
+Rune can capture the running UI without a display server. It uses the CPU renderer when no GPU adapter is available.
+
+```bash
+cargo run -- --scene preview --snap mosaicterm.png --tree mosaicterm.json --size 1000x640 --scale 1
+cargo run -- --script steps.json --realtime --tree replay.json
+```
+
+Refer to [Rune's headless input reference](https://github.com/anomalyco/rune/blob/dev/crates/rune/README.md#headless-input-scripts) for the script format.
 
 Documentation is built with MkDocs Material:
 
@@ -128,4 +140,4 @@ MIT -- see [LICENSE](LICENSE).
 
 ## Acknowledgments
 
-Inspired by [Warp](https://warp.dev). Built with [egui](https://github.com/emilk/egui), [portable-pty](https://github.com/wez/wezterm/tree/main/crates/portable-pty), and [vte](https://github.com/alacritty/vte).
+Inspired by [Warp](https://warp.dev). Built with [Rune](https://github.com/anomalyco/rune), [portable-pty](https://github.com/wez/wezterm/tree/main/crates/portable-pty), and [vte](https://github.com/alacritty/vte). The bundled IBM Plex Mono font is distributed under the [SIL Open Font License](assets/fonts/IBMPlexMono-LICENSE.txt).

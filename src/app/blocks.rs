@@ -236,7 +236,7 @@ pub(super) fn history(app: &MosaicTermApp, pane_id: &str, blocks: &[CommandBlock
             block.output.len(),
             block.output.last().map(|line| line.timestamp),
         );
-        let key = format!("block-view-{}", block.id);
+        let key = format!("block-{}", block.id);
         history = history.child(rune::memo(key, version, || {
             command_block(
                 pane_id,

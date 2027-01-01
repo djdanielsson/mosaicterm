@@ -109,6 +109,7 @@ fn print_help() {
     println!("    -t, --theme <THEME>    Initial theme (dark, light, high-contrast)");
     println!("    -h, -?, --help         Print this help message");
     println!("    -v, --version          Print version information");
+    println!("    --snap, --tree, --script  Rune headless rendering and input");
     println!();
     println!("CONFIGURATION:");
     println!("    MosaicTerm looks for configuration files in the following order:");
@@ -116,8 +117,7 @@ fn print_help() {
     println!("    2. $XDG_CONFIG_HOME/mosaicterm/config.toml");
     println!("    3. ~/.config/mosaicterm/config.toml");
     println!("    4. ~/.mosaicterm/config.toml");
-    println!("    5. ./mosaicterm/config.toml");
-    println!("    6. Built-in defaults");
+    println!("    5. Built-in defaults");
     println!();
     println!("ENVIRONMENT:");
     println!("    MOSAICTERM_CONFIG     Path to configuration file");

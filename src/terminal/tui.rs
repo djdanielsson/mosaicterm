@@ -354,8 +354,6 @@ pub struct TuiScreen {
     cursor_visible: bool,
     application_cursor: bool,
     bracketed_paste: bool,
-    /// When the overlay was activated (for grace-period exit detection)
-    started_at: Option<std::time::Instant>,
     /// Whether the TUI app has entered alternate screen buffer
     saw_alt_screen_enter: bool,
 }
@@ -381,7 +379,6 @@ impl TuiScreen {
             cursor_visible: true,
             application_cursor: false,
             bracketed_paste: false,
-            started_at: None,
             saw_alt_screen_enter: false,
         }
     }
@@ -416,7 +413,6 @@ impl TuiScreen {
         self.ghostty_dirty = self.ghostty.is_some();
         self.screen_buffer.clear();
         self.has_exited = false;
-        self.started_at = Some(std::time::Instant::now());
         self.saw_alt_screen_enter = false;
     }
 
@@ -428,15 +424,7 @@ impl TuiScreen {
         self.command = None;
         self.screen_buffer.clear();
         self.has_exited = false;
-        self.started_at = None;
         self.saw_alt_screen_enter = false;
-    }
-
-    /// Whether the overlay is still in the startup grace period (ignore exit sequences)
-    pub fn in_grace_period(&self) -> bool {
-        self.started_at
-            .map(|t| t.elapsed() < std::time::Duration::from_millis(800))
-            .unwrap_or(false)
     }
 
     /// Record that we saw the alt screen enter sequence

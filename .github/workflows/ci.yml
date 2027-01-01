@@ -250,7 +250,7 @@ jobs:
       - name: Setup Rust (MSRV)
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.95"  # MSRV — eframe 0.36 requires 1.95+
+          toolchain: "1.99"  # Rune MSRV
 
       - name: Cache dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
