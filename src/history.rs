@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::Result;
@@ -59,6 +59,10 @@ impl HistoryManager {
     }
 
     /// Load history from file
+    ///
+    /// Each line is a JSON-encoded string, which keeps embedded newlines and
+    /// other control characters in a single record. Plain line-based files
+    /// written by older versions are still accepted as a fallback.
     pub fn load(&mut self) -> Result<()> {
         match std::fs::symlink_metadata(&self.history_file) {
             Ok(metadata) => {
@@ -74,73 +78,82 @@ impl HistoryManager {
             Err(err) => return Err(err.into()),
         }
 
-        let file = File::open(&self.history_file)?;
-        let reader = BufReader::new(file);
-
-        self.history.clear();
-        for line in reader.lines() {
-            let line = line?;
-            if !line.trim().is_empty() {
-                self.history.push_back(line);
+        // Read and parse into a fresh collection so a load error leaves the
+        // in-memory history untouched.
+        let contents = std::fs::read_to_string(&self.history_file)?;
+        let mut entries = VecDeque::new();
+        for line in contents.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let entry = serde_json::from_str::<String>(line).unwrap_or_else(|_| line.to_string());
+            if !entry.trim().is_empty() {
+                entries.push_back(entry);
             }
         }
 
         // Trim to max size
-        while self.history.len() > self.max_size {
-            self.history.pop_front();
+        while entries.len() > self.max_size {
+            entries.pop_front();
         }
 
+        self.history = entries;
         Ok(())
     }
 
-    /// Save history to file
+    /// Save history to file atomically
     pub fn save(&self) -> Result<()> {
+        self.write_entries(self.history.iter())
+    }
+
+    /// Write entries to a private temporary file in the same directory and
+    /// atomically rename it over the history file, so a crash mid-save cannot
+    /// truncate or corrupt the previous history. Entries are JSON-encoded so
+    /// embedded newlines and control characters survive a round trip.
+    fn write_entries<'a, I>(&self, entries: I) -> Result<()>
+    where
+        I: IntoIterator<Item = &'a String>,
+    {
+        // Reject symlinks before replacing the file.
+        match std::fs::symlink_metadata(&self.history_file) {
+            Ok(metadata) => Self::reject_symlink(&self.history_file, &metadata)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+
+        let parent = self
+            .history_file
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        // Write to a private temporary file in the same directory, then
+        // atomically rename it into place so the history file is never
+        // observable with permissive permissions or partial contents.
+        let temp_file = tempfile::Builder::new()
+            .prefix(".mosaicterm_history.")
+            .tempfile_in(parent)?;
+        Self::set_secure_permissions(temp_file.path())?;
+        {
+            let mut writer = BufWriter::new(temp_file.as_file());
+            for entry in entries {
+                serde_json::to_writer(&mut writer, entry)?;
+                writer.write_all(b"\n")?;
+            }
+            writer.flush()?;
+        }
+        temp_file.as_file().sync_all()?;
+        temp_file
+            .persist(&self.history_file)
+            .map_err(|error| error.error)?;
+
+        // Best-effort fsync of the parent directory so the rename is durable.
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            // Reject symlinks before replacing the file.
-            if let Ok(metadata) = std::fs::symlink_metadata(&self.history_file) {
-                Self::reject_symlink(&self.history_file, &metadata)?;
-            }
-
-            let parent = self
-                .history_file
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-
-            // Write to a private temporary file in the same directory, then
-            // atomically rename it into place so the history file is never
-            // observable with permissive permissions or partial contents.
-            let tmp = tempfile::Builder::new()
-                .prefix(".mosaicterm_history.")
-                .tempfile_in(parent)?;
-            let mut perms = tmp.as_file().metadata()?.permissions();
-            perms.set_mode(0o600);
-            tmp.as_file().set_permissions(perms)?;
-
-            {
-                let mut file = tmp.as_file();
-                for entry in &self.history {
-                    writeln!(file, "{}", entry)?;
-                }
-                file.flush()?;
-            }
-
-            tmp.persist(&self.history_file).map_err(|err| err.error)?;
-            Ok(())
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
         }
-        #[cfg(not(unix))]
-        {
-            // Windows: File permissions are handled by NTFS ACLs in the
-            // user's home directory, which is already protected.
-            let mut file = File::create(&self.history_file)?;
-            for entry in &self.history {
-                writeln!(file, "{}", entry)?;
-            }
-            Ok(())
-        }
+
+        Ok(())
     }
 
     /// Add a command to history
@@ -481,7 +494,14 @@ mod tests {
             0o600,
             "Save must not preserve permissive mode on an existing history file"
         );
-        assert_eq!(std::fs::read_to_string(&history_path).unwrap(), "pwd\n");
+        // Entries are JSON-encoded lines (issue #163) while the atomic
+        // save keeps the tightened permissions (issue #162).
+        assert_eq!(std::fs::read_to_string(&history_path).unwrap(), "\"pwd\"\n");
+        let reloaded = HistoryManager::with_path(history_path.clone()).unwrap();
+        assert_eq!(
+            reloaded.entries().iter().cloned().collect::<Vec<_>>(),
+            vec!["pwd".to_string()]
+        );
         // No temporary files should be left behind.
         let leftovers: Vec<_> = std::fs::read_dir(temp_dir.path())
             .unwrap()
@@ -528,6 +548,26 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_save_rejects_symlinked_history_file() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let target = temp_dir.path().join("target.txt");
+        std::fs::write(&target, "secret\n").unwrap();
+        let path = temp_dir.path().join("history.txt");
+        let mut manager = HistoryManager::with_path(path.clone()).unwrap();
+        manager.add("ls -la".to_string()).unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        assert!(
+            manager.save().is_err(),
+            "Saving over a symlinked history file must be rejected"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "secret\n");
+    }
+
     #[test]
     fn test_add_removes_duplicates() {
         // Create manager with temp file to avoid loading existing history
@@ -546,5 +586,91 @@ mod tests {
         // Should only have 2 entries, with "ls" at the end
         assert_eq!(manager.history.len(), 2);
         assert_eq!(manager.history.back().unwrap(), "ls");
+    }
+
+    #[test]
+    fn test_multiline_commands_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        let multiline = "for x in a b; do\n  echo \"$x\"\ndone";
+        let mut manager = HistoryManager::with_path(path.clone()).unwrap();
+        manager.add(multiline.to_string()).unwrap();
+        manager.add("ls -la".to_string()).unwrap();
+
+        let reloaded = HistoryManager::with_path(path).unwrap();
+        let entries: Vec<String> = reloaded.entries().iter().cloned().collect();
+        assert_eq!(entries, vec![multiline.to_string(), "ls -la".to_string()]);
+    }
+
+    #[test]
+    fn test_loads_legacy_line_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        std::fs::write(&path, "ls -la\npwd\n").unwrap();
+
+        let manager = HistoryManager::with_path(path).unwrap();
+        let entries: Vec<String> = manager.entries().iter().cloned().collect();
+        assert_eq!(entries, vec!["ls -la".to_string(), "pwd".to_string()]);
+    }
+
+    #[test]
+    fn test_load_error_keeps_existing_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        let mut manager = HistoryManager::with_path(path.clone()).unwrap();
+        manager.add("ls -la".to_string()).unwrap();
+        let before: Vec<String> = manager.entries().iter().cloned().collect();
+
+        // Corrupt the file with invalid UTF-8 so loading fails.
+        std::fs::write(&path, [0xff, 0xfe, b'\n']).unwrap();
+        assert!(manager.load().is_err());
+
+        let after: Vec<String> = manager.entries().iter().cloned().collect();
+        assert_eq!(after, before, "failed load must not discard prior entries");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_failed_save_preserves_existing_history_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        let mut manager = HistoryManager::with_path(path.clone()).unwrap();
+        manager.add("first".to_string()).unwrap();
+        let original = std::fs::read_to_string(&path).unwrap();
+
+        // A read-only directory prevents creating the same-directory temp file,
+        // while the existing history file itself is still writable.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let enforced = std::fs::write(dir.path().join("probe"), b"x").is_err();
+        let result = manager.add("second".to_string());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        if !enforced {
+            // Running with privileges that bypass directory permissions.
+            return;
+        }
+
+        assert!(
+            result.is_err(),
+            "save should fail when the temp file cannot be created"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn test_save_leaves_no_temporary_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        let mut manager = HistoryManager::with_path(path.clone()).unwrap();
+        manager.add("ls -la".to_string()).unwrap();
+        manager.save().unwrap();
+
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("history")]);
     }
 }
