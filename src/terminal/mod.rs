@@ -782,3 +782,7 @@ mod tests {
         assert_eq!(stats.ansi_codes_count, 0);
     }
 }
+
+mod ghostty;
+pub mod ssh_prompt;
+pub mod tui;

@@ -52,6 +52,19 @@ impl Default for LoadOptions {
     }
 }
 
+// Palette entries can be a hex string or an RGBA object. Merge theme sections recursively
+// while keeping individual explicit color values intact.
+fn overlay_theme(base: &mut serde_json::Value, overlay: serde_json::Value) {
+    match (base, overlay) {
+        (serde_json::Value::Object(base), serde_json::Value::Object(overlay)) => {
+            for (key, value) in overlay {
+                overlay_theme(base.entry(key).or_insert(serde_json::Value::Null), value);
+            }
+        }
+        (base, value) => *base = value,
+    }
+}
+
 impl ConfigLoader {
     /// Create a new configuration loader
     pub fn new() -> Self {
@@ -69,20 +82,22 @@ impl ConfigLoader {
 
     /// Load configuration with custom options
     pub fn load_with_options(options: LoadOptions) -> Result<Config> {
-        let mut loader = Self::new();
+        Self::new().load_config(options)
+    }
 
+    pub(super) fn load_config(&mut self, options: LoadOptions) -> Result<Config> {
         // Try to find and load existing configuration
-        if let Some((path, config)) = loader.find_and_load_config()? {
-            loader.current_path = Some(path);
+        if let Some((path, config)) = self.find_and_load_config()? {
+            self.current_path = Some(path);
 
             let config = if options.merge_defaults {
-                loader.merge_with_defaults(config)
+                self.merge_with_defaults(config)
             } else {
                 config
             };
 
             if options.validate {
-                loader.validate_config(&config)?;
+                self.validate_config(&config)?;
             }
 
             return Ok(config);
@@ -92,7 +107,7 @@ impl ConfigLoader {
         if options.create_default {
             let config = Config::default();
             if options.validate {
-                loader.validate_config(&config)?;
+                self.validate_config(&config)?;
             }
             Ok(config)
         } else {
@@ -183,26 +198,70 @@ impl ConfigLoader {
     /// Load a specific configuration file
     fn load_config_file(&self, path: &Path, format: ConfigFormat) -> Result<Config> {
         let content = fs::read_to_string(path)?;
-
-        match format {
-            ConfigFormat::Toml => toml::from_str(&content).map_err(|e| Error::ConfigParseFailed {
-                format: "TOML".to_string(),
-                reason: e.to_string(),
-            }),
-            ConfigFormat::Json => {
+        let (mut raw, format_name): (serde_json::Value, _) = match format {
+            ConfigFormat::Toml => (
+                toml::from_str(&content).map_err(|e| Error::ConfigParseFailed {
+                    format: "TOML".into(),
+                    reason: e.to_string(),
+                })?,
+                "TOML",
+            ),
+            ConfigFormat::Json => (
                 serde_json::from_str(&content).map_err(|e| Error::ConfigParseFailed {
-                    format: "JSON".to_string(),
+                    format: "JSON".into(),
                     reason: e.to_string(),
-                })
-            }
+                })?,
+                "JSON",
+            ),
             #[cfg(feature = "yaml")]
-            ConfigFormat::Yaml => {
+            ConfigFormat::Yaml => (
                 serde_yaml::from_str(&content).map_err(|e| Error::ConfigParseFailed {
-                    format: "YAML".to_string(),
+                    format: "YAML".into(),
                     reason: e.to_string(),
-                })
+                })?,
+                "YAML",
+            ),
+        };
+
+        if let Some(ui) = raw.get_mut("ui").and_then(serde_json::Value::as_object_mut) {
+            let mut manager = super::ThemeManager::new();
+            if let Some(name) = ui.get("theme_name").and_then(serde_json::Value::as_str) {
+                manager.set_theme(name)?;
+            }
+            if let Some(name) = ui.get("ansi_preset").and_then(serde_json::Value::as_str) {
+                manager.apply_color_scheme(name)?;
+            }
+            if ui.contains_key("theme_name")
+                || ui.contains_key("ansi_preset")
+                || ui.contains_key("theme")
+            {
+                let theme = manager.ui_theme()?;
+                let mut palette =
+                    serde_json::to_value(theme).map_err(|e| Error::ConfigParseFailed {
+                        format: format_name.into(),
+                        reason: e.to_string(),
+                    })?;
+                if let Some(overrides) = ui.remove("theme") {
+                    overlay_theme(&mut palette, overrides);
+                }
+                ui.insert("theme".into(), palette);
             }
         }
+
+        serde_json::from_value(raw).map_err(|e| Error::ConfigParseFailed {
+            format: format_name.into(),
+            reason: e.to_string(),
+        })
+    }
+
+    pub(super) fn read_path(path: &Path) -> Result<Config> {
+        let loader = Self::new();
+        let config = loader.load_config_file(
+            path,
+            super::utils::get_config_format(path).unwrap_or(ConfigFormat::Toml),
+        )?;
+        loader.validate_config(&config)?;
+        Ok(config)
     }
 
     /// Get configuration file path for a specific format

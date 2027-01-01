@@ -141,6 +141,12 @@ impl ConfigWatcher {
 
     /// Check if a file system event is for our config file
     fn is_config_file_event(&self, event: &Event) -> bool {
+        if !matches!(
+            event.kind,
+            notify::EventKind::Create(_) | notify::EventKind::Modify(_) | notify::EventKind::Any
+        ) {
+            return false;
+        }
         event.paths.iter().any(|p| {
             p.canonicalize()
                 .ok()
@@ -153,46 +159,7 @@ impl ConfigWatcher {
     fn reload_config(&mut self) -> Result<Config> {
         std::thread::sleep(Duration::from_millis(100));
 
-        let content = std::fs::read_to_string(&self.config_path).map_err(crate::Error::Io)?;
-
-        // Detect format from file extension
-        let new_config: Config = match self.config_path.extension().and_then(|e| e.to_str()) {
-            Some("json") => {
-                serde_json::from_str(&content).map_err(|e| crate::Error::ConfigParseFailed {
-                    format: "JSON".to_string(),
-                    reason: e.to_string(),
-                })?
-            }
-            _ => toml::from_str(&content).map_err(|e| crate::Error::ConfigParseFailed {
-                format: "TOML".to_string(),
-                reason: e.to_string(),
-            })?,
-        };
-
-        // Validate before accepting
-        if new_config.ui.font_size == 0 || new_config.ui.font_size > 72 {
-            return Err(crate::Error::ConfigValidationFailed {
-                field: "ui.font_size".to_string(),
-                reason: "Font size must be between 1 and 72".to_string(),
-            });
-        }
-        if !new_config.terminal.shell_path.as_os_str().is_empty()
-            && !new_config.terminal.shell_path.exists()
-        {
-            return Err(crate::Error::ConfigValidationFailed {
-                field: "terminal.shell_path".to_string(),
-                reason: format!(
-                    "Shell path does not exist: {}",
-                    new_config.terminal.shell_path.display()
-                ),
-            });
-        }
-        if new_config.pty.buffer_size == 0 {
-            return Err(crate::Error::ConfigValidationFailed {
-                field: "pty.buffer_size".to_string(),
-                reason: "PTY buffer size must be greater than 0".to_string(),
-            });
-        }
+        let new_config = super::loader::ConfigLoader::read_path(&self.config_path)?;
 
         if let Ok(mut current) = self.current_config.lock() {
             *current = new_config.clone();

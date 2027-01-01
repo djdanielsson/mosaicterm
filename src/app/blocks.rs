@@ -3,8 +3,9 @@
 use mosaicterm::models::config::{AnsiColors, Color as ConfigColor, Theme};
 use mosaicterm::models::{CommandBlock, ExecutionStatus, OutputLine};
 use rune::text::Span;
-use rune::{col, row, text, Color, El, Family, ScrollSpec, TextStyle};
+use rune::{col, row, text, Align, Color, El, Family, ScrollSpec, Side, TextStyle, Tx};
 
+use super::view::button;
 use super::MosaicTermApp;
 
 pub(super) fn color(value: &ConfigColor) -> Color {
@@ -108,7 +109,7 @@ impl Sgr {
     }
 }
 
-fn indexed(index: u8, palette: &[Color; 16]) -> Color {
+pub(super) fn indexed(index: u8, palette: &[Color; 16]) -> Color {
     match index {
         0..=15 => palette[usize::from(index)],
         16..=231 => {
@@ -201,6 +202,7 @@ fn append_run(
 pub(super) fn history(app: &MosaicTermApp, pane_id: &str, blocks: &[CommandBlock]) -> El {
     let config = &app.runtime_config.config().ui;
     let theme = &config.theme;
+    let pane = pane_id.to_owned();
     let mut history = col()
         .key(format!("history-{pane_id}"))
         .role("region")
@@ -210,7 +212,13 @@ pub(super) fn history(app: &MosaicTermApp, pane_id: &str, blocks: &[CommandBlock
         .min_h(0.0)
         .padding(10.0)
         .gap(8.0)
-        .scroll(ScrollSpec::stick_bottom());
+        .scroll(ScrollSpec::stick_bottom())
+        .on_layout(move |app: &mut MosaicTermApp, [_, _, w, h]| {
+            app.set_pane_viewport(&pane, [w, h])
+        });
+    if !config.word_wrap {
+        history = history.scroll_xy();
+    }
 
     if blocks.is_empty() {
         history = history.child(
@@ -221,12 +229,36 @@ pub(super) fn history(app: &MosaicTermApp, pane_id: &str, blocks: &[CommandBlock
     }
 
     for block in blocks {
-        history = history.child(command_block(block, theme, config.font_size as f32));
+        let version = (
+            app.theme_revision,
+            block.status as u8,
+            block.exit_code,
+            block.output.len(),
+            block.output.last().map(|line| line.timestamp),
+        );
+        let key = format!("block-view-{}", block.id);
+        history = history.child(rune::memo(key, version, || {
+            command_block(
+                pane_id,
+                block,
+                theme,
+                app.terminal_font(),
+                config.word_wrap,
+                config.show_line_numbers,
+            )
+        }));
     }
     history
 }
 
-fn command_block(block: &CommandBlock, theme: &Theme, size: f32) -> El {
+fn command_block(
+    pane_id: &str,
+    block: &CommandBlock,
+    theme: &Theme,
+    font: TextStyle,
+    wrap: bool,
+    line_numbers: bool,
+) -> El {
     let colors = &theme.blocks;
     let (status, tint) = match block.status {
         ExecutionStatus::Pending => ("Pending".into(), &colors.status_pending),
@@ -246,10 +278,10 @@ fn command_block(block: &CommandBlock, theme: &Theme, size: f32) -> El {
         .gap(10.0)
         .padding(8.0)
         .fill(color(&colors.header_background))
-        .child(text("$").font(mono(size)).color(color(&colors.prompt)))
+        .child(text("$").font(font).color(color(&colors.prompt)))
         .child(
             text(block.command.as_str())
-                .font(mono(size))
+                .font(font)
                 .color(color(&colors.command_text))
                 .grow(1.0)
                 .truncate()
@@ -261,8 +293,29 @@ fn command_block(block: &CommandBlock, theme: &Theme, size: f32) -> El {
                 .font(mono(11.0))
                 .color(color(&colors.timestamp)),
         );
+    let pane_id = pane_id.to_owned();
+    let block_id = block.id.clone();
     let mut view = col()
         .key(format!("block-{}", block.id))
+        .on_secondary_press(move |app: &mut MosaicTermApp, pos, tx| {
+            let output_id = format!("output-{block_id}");
+            let selected = tx.text_selection().and_then(|selection| {
+                let selected: Vec<_> = selection
+                    .texts()
+                    .iter()
+                    .filter(|part| part.key() == Some(output_id.as_str()))
+                    .map(|part| part.text.as_str())
+                    .collect();
+                (!selected.is_empty()).then(|| selected.join("\n"))
+            });
+            app.activate_pane(&pane_id);
+            app.block_menu = Some(BlockMenu {
+                id: block_id.clone(),
+                position: [pos.x, pos.y],
+                selected,
+            });
+            tx.focus_when_shown("block-menu-copy-command", false);
+        })
         .w_full()
         .radius(5.0)
         .border(1.0, color(&colors.border))
@@ -271,20 +324,153 @@ fn command_block(block: &CommandBlock, theme: &Theme, size: f32) -> El {
 
     if !block.output.is_empty() {
         let (output, spans) = output_text(&block.output, theme);
-        view = view.child(
-            text(output)
-                .key(format!("output-{}", block.id))
+        let mut content = text(output)
+            .key(format!("output-{}", block.id))
+            .font(font)
+            .spans(spans)
+            .color(color(&colors.output_text))
+            .selection_color(color(&theme.selection))
+            .selectable(true)
+            .padding(8.0);
+        if wrap {
+            content = content.w_full().wrap();
+        }
+        if line_numbers {
+            let numbers = (1..=block.output.len())
+                .map(|n| format!("{n:>4}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let gutter = text(numbers)
+                .font(font)
+                .color(color(&colors.timestamp))
+                .padding(8.0);
+            content = row()
                 .w_full()
-                .font(mono(size))
-                .wrap()
-                .spans(spans)
-                .color(color(&colors.output_text))
-                .selection_color(color(&theme.selection))
-                .selectable(true)
-                .padding(8.0),
-        );
+                .child(gutter)
+                .child(content.grow(1.0).min_w(0.0));
+        }
+        view = view.child(content);
     }
     view
+}
+
+pub(super) struct BlockMenu {
+    id: String,
+    position: [f32; 2],
+    selected: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum BlockAction {
+    CopySelection,
+    CopyCommand,
+    CopyOutput,
+    CopyBoth,
+    Rerun,
+    Interrupt,
+}
+
+pub(super) fn context_menu(app: &MosaicTermApp, theme: &Theme) -> Option<El> {
+    let menu = app.block_menu.as_ref()?;
+    let block = app
+        .state_manager
+        .get_command_history()
+        .iter()
+        .find(|block| block.id == menu.id)?;
+    let [x, y] = menu.position;
+    let mut view = col()
+        .key("block-menu")
+        .role("menu")
+        .label("Command actions")
+        .anchored_rect_fit([x, y, 0.0, 0.0], Side::Bottom, Align::Start, 0.0)
+        .modal_tx(true, close_menu)
+        .w(195.0)
+        .gap(3.0)
+        .padding(6.0)
+        .radius(5.0)
+        .fill(color(&theme.status_bar.background))
+        .border(1.0, color(&theme.accent));
+    for (key, label, action, enabled) in [
+        (
+            "selection",
+            "Copy selection",
+            BlockAction::CopySelection,
+            menu.selected.is_some(),
+        ),
+        ("command", "Copy command", BlockAction::CopyCommand, true),
+        (
+            "output",
+            "Copy output",
+            BlockAction::CopyOutput,
+            !block.output.is_empty(),
+        ),
+        (
+            "both",
+            "Copy command and output",
+            BlockAction::CopyBoth,
+            !block.output.is_empty(),
+        ),
+        (
+            "rerun",
+            "Run again",
+            BlockAction::Rerun,
+            app.can_submit_command(),
+        ),
+        (
+            "interrupt",
+            "Interrupt",
+            BlockAction::Interrupt,
+            app.pane.pending_block.as_deref() == Some(&block.id),
+        ),
+    ] {
+        if enabled {
+            view = view.child(button(
+                format!("block-menu-copy-{key}"),
+                label,
+                theme,
+                move |app, tx| {
+                    app.block_action(action, tx);
+                },
+            ));
+        }
+    }
+    Some(view)
+}
+
+fn close_menu(app: &mut MosaicTermApp, tx: &mut Tx) {
+    app.block_menu = None;
+    tx.focus_when_shown(super::command_input::COMMAND_INPUT, false);
+}
+
+impl MosaicTermApp {
+    fn block_action(&mut self, action: BlockAction, tx: &mut Tx) {
+        let Some(menu) = self.block_menu.take() else {
+            return;
+        };
+        let Some(block) = self
+            .state_manager
+            .get_command_history()
+            .iter()
+            .find(|block| block.id == menu.id)
+        else {
+            return;
+        };
+        match action {
+            BlockAction::CopySelection => {
+                if let Some(selected) = menu.selected {
+                    tx.copy(selected);
+                }
+            }
+            BlockAction::CopyCommand => tx.copy(block.command.clone()),
+            BlockAction::CopyOutput => tx.copy(block.get_plain_output()),
+            BlockAction::CopyBoth => {
+                tx.copy(format!("{}\n{}", block.command, block.get_plain_output()))
+            }
+            BlockAction::Rerun => self.run_command_again(block.command.clone()),
+            BlockAction::Interrupt => self.handle_interrupt_specific_command(menu.id),
+        }
+        tx.focus_when_shown(super::command_input::COMMAND_INPUT, false);
+    }
 }
 
 #[cfg(test)]

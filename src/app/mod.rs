@@ -11,7 +11,7 @@
 //!
 //! ## Architecture
 //!
-//! The app runs in a single-threaded event loop managed by `egui`, with background threads
+//! The app runs in a single-threaded event loop managed by Rune, with background threads
 //! for PTY I/O. Communication happens via async channels.
 //!
 //! ## Module Organization
@@ -57,8 +57,10 @@
 
 // Submodules
 mod async_ops;
+mod auth;
 mod blocks;
 mod command_input;
+mod fullscreen;
 mod view;
 
 pub(super) use view::launch;
@@ -69,11 +71,10 @@ mod input;
 pub mod pane_tree;
 mod persistent;
 mod prompt;
+mod settings;
 mod ssh;
 
 use command_input::{CommandInput, HistorySearch, Suggestions};
-#[cfg(test)]
-use eframe::egui;
 use futures::executor;
 use mosaicterm::config::{prompt::PromptFormatter, RuntimeConfig, TerminalConfig};
 use mosaicterm::context::ContextDetector;
@@ -179,8 +180,10 @@ struct PaneSession {
     /// It is kept as the last line of the pending block and replaced as more
     /// output arrives or when the line completes.
     live_partial_line: Option<String>,
-    tui_overlay: mosaicterm::ui::TuiOverlay,
-    ssh_prompt_overlay: mosaicterm::ui::SshPromptOverlay,
+    tui_overlay: mosaicterm::terminal::tui::TuiScreen,
+    viewport: [f32; 2],
+    waiting_for_prompt: bool,
+    auth_prompt: Option<auth::AuthPrompt>,
     ssh_prompt_buffer: String,
     ssh_session_active: bool,
     ssh_session_command: Option<String>,
@@ -209,8 +212,10 @@ pub struct MosaicTermApp {
     runtime_config: RuntimeConfig,
     /// History manager for persistent command history
     history_manager: mosaicterm::history::HistoryManager,
-    /// Whether custom fonts have been loaded
-    fonts_loaded: bool,
+    settings: settings::Settings,
+    theme_revision: u64,
+    next_stats: f64,
+    block_menu: Option<blocks::BlockMenu>,
     /// Whether to show the About dialog
     show_about_dialog: bool,
     /// Whether to show the Dev panel
@@ -225,20 +230,18 @@ pub struct MosaicTermApp {
     /// Context detector for environment tracking (venv, nvm, conda, etc.)
     context_detector: ContextDetector,
     /// Tokio runtime for async operations
-    #[allow(dead_code)]
     runtime: tokio::runtime::Runtime,
     /// Channel for sending async requests from UI to background
     async_tx: mpsc::UnboundedSender<AsyncRequest>,
     /// Channel for receiving async results from background to UI
     async_rx: mpsc::UnboundedReceiver<AsyncResult>,
-    /// UI color theme (cached egui colors from config)
-    ui_colors: mosaicterm::ui::UiColors,
     /// Tool availability detection (Phase 5)
     tool_availability: ToolAvailability,
     sessions: persistent::SessionPanel,
     /// Request scrolling the command history to the newest block.
     scroll_history_to_bottom: bool,
-    viewport: [f32; 2],
+    tui_viewport: [f32; 2],
+    last_tui_escape: Option<f64>,
     next_tick: f64,
 }
 
@@ -655,18 +658,6 @@ impl MosaicTermApp {
             .clone();
         let pane_tree = pane_tree::PaneTree::new(pane_tree::Pane::new("pane-0".into(), session_id));
 
-        // Create UI colors from theme before moving runtime_config
-        let theme = &runtime_config.config().ui.theme;
-        info!(
-            "🎨 Theme colors loaded - background: {:?}, foreground: {:?}",
-            theme.background, theme.foreground
-        );
-        info!(
-            "🎨 Block colors - status_running: {:?}, status_completed: {:?}",
-            theme.blocks.status_running, theme.blocks.status_completed
-        );
-        let ui_colors = mosaicterm::ui::UiColors::from_theme(theme);
-
         let tool_availability = ToolAvailability::detect();
         info!(
             "Detected tools: fzf={}, zoxide={}, tmux={}, fd={}, bat={}, eza={}",
@@ -694,7 +685,10 @@ impl MosaicTermApp {
                 error!("Failed to create history manager: {}", e);
                 mosaicterm::history::HistoryManager::default()
             }),
-            fonts_loaded: false,
+            settings: settings::Settings::default(),
+            theme_revision: 0,
+            next_stats: 0.0,
+            block_menu: None,
             show_about_dialog: false,
             show_dev_panel: false,
             startup_messages: Vec::new(),
@@ -705,11 +699,11 @@ impl MosaicTermApp {
             runtime,
             async_tx: request_tx,
             async_rx: result_rx,
-            ui_colors,
             tool_availability,
             sessions: persistent::SessionPanel::default(),
             scroll_history_to_bottom: false,
-            viewport: [0.0; 2],
+            tui_viewport: [0.0; 2],
+            last_tui_escape: None,
             next_tick: 0.0,
         }
     }
@@ -721,7 +715,6 @@ impl MosaicTermApp {
             PromptFormatter::new(runtime_config.config().terminal.prompt_format.clone())
                 .with_style(runtime_config.config().prompt.style.clone())
                 .with_custom_segments(runtime_config.config().prompt.segments.clone());
-        app.ui_colors = mosaicterm::ui::UiColors::from_theme(&runtime_config.config().ui.theme);
         app.runtime_config = runtime_config;
         app
     }
@@ -852,7 +845,8 @@ impl MosaicTermApp {
         self.scroll_history_to_bottom = true;
 
         if is_tui {
-            self.pane.tui_overlay.start(command, handle.id);
+            self.pane.tui_overlay.start(command);
+            self.last_tui_escape = None;
         }
         Ok(())
     }
@@ -982,16 +976,6 @@ impl MosaicTermApp {
     pub fn update_state(&mut self) {
         let terminal_ready = self.pane.terminal.is_some();
         self.state_manager.set_terminal_ready(terminal_ready);
-
-        // Update UI components if needed
-        self.update_ui_components();
-    }
-
-    /// Update UI components with latest data
-    fn update_ui_components(&mut self) {
-        // Update command blocks with current history
-        // This would be called when command history changes
-        debug!("UI components updated");
     }
 
     /// Set status message
@@ -1011,12 +995,6 @@ impl MosaicTermApp {
     /// Stop loading indicator
     pub fn stop_loading(&mut self) {
         self.state_manager.set_loading(false, None);
-    }
-
-    /// Get loading spinner character for current frame
-    fn loading_spinner(&self) -> &'static str {
-        const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-        SPINNER_FRAMES[self.state_manager.loading_frame() % SPINNER_FRAMES.len()]
     }
 
     /// Convert technical error to user-friendly message
@@ -1178,6 +1156,7 @@ impl MosaicTermApp {
         self.update_prompt();
         self.pane_focus_requested = true;
         self.close_input_popups();
+        self.block_menu = None;
     }
 
     fn resize_session(pty_manager: &PtyManager, session: &mut PaneSession, size: (u16, u16)) {
@@ -1200,6 +1179,22 @@ impl MosaicTermApp {
         }
     }
 
+    fn pane_session(&self, pane_id: &str) -> Option<&PaneSession> {
+        if self.pane_tree.active_id() == pane_id {
+            Some(&self.pane)
+        } else {
+            self.pane_tree.find_pane(pane_id).map(|pane| &pane.session)
+        }
+    }
+
+    fn set_pane_viewport(&mut self, pane_id: &str, viewport: [f32; 2]) {
+        if self.pane_tree.active_id() == pane_id {
+            self.pane.viewport = viewport;
+        } else if let Some(pane) = self.pane_tree.find_pane_mut(pane_id) {
+            pane.session.viewport = viewport;
+        }
+    }
+
     fn resize_pane(&mut self, pane_id: &str, size: (u16, u16)) {
         let session = if self.pane_tree.active_id() == pane_id {
             &mut self.pane
@@ -1208,7 +1203,7 @@ impl MosaicTermApp {
         } else {
             return;
         };
-        if !session.tui_overlay.is_active() {
+        if !session.tui_overlay.is_active() || session.tui_overlay.has_exited() {
             Self::resize_session(&self.pty_manager, session, size);
         }
     }
@@ -1356,7 +1351,7 @@ impl MosaicTermApp {
 
         let mut changed = false;
         let before_command = self.pane.pending_block.is_some();
-        let before_prompt = self.pane.awaiting_shell_prompt();
+        let before_prompt = self.pane.waiting_for_prompt;
         // Bound per-frame work so a noisy process cannot starve other panes or the UI.
         for _ in 0..64 {
             match executor::block_on(self.pty_manager.try_read_output_now(&handle)) {
@@ -1415,10 +1410,13 @@ impl MosaicTermApp {
             }
         }
 
+        let before_timeout = self.state_manager.last_command_time().is_some();
         self.check_command_timeout(&handle);
+        self.pane.waiting_for_prompt = self.pane.awaiting_shell_prompt();
         changed
+            || before_timeout != self.state_manager.last_command_time().is_some()
             || before_command != self.pane.pending_block.is_some()
-            || before_prompt != self.pane.awaiting_shell_prompt()
+            || before_prompt != self.pane.waiting_for_prompt
     }
 
     fn integrated_shell_ready(&self) -> bool {
@@ -1460,6 +1458,33 @@ impl MosaicTermApp {
     fn apply_terminal_event(&mut self, event: TerminalEvent) {
         match event {
             TerminalEvent::Reset => self.pane.program_statuses.clear(),
+            TerminalEvent::AlternateScreen(true) => {
+                let screen = &mut self.pane.tui_overlay;
+                if !screen.is_active() || screen.has_exited() {
+                    if let Some(command) = self.pane.pending_block.as_ref().and_then(|id| {
+                        self.state_manager
+                            .get_command_history()
+                            .iter()
+                            .rev()
+                            .find(|block| &block.id == id)
+                            .map(|block| block.command.clone())
+                    }) {
+                        screen.start(command);
+                        self.last_tui_escape = None;
+                        if let Some(id) = self.pane.pending_block.as_deref() {
+                            self.state_manager
+                                .update_command_block_status(id, ExecutionStatus::TuiMode);
+                        }
+                    }
+                }
+                screen.note_alt_screen_enter();
+            }
+            TerminalEvent::AlternateScreen(false) => {
+                if self.pane.tui_overlay.is_active() && self.pane.tui_overlay.saw_alt_screen() {
+                    self.pane.tui_overlay.mark_exited();
+                    self.pane_focus_requested = true;
+                }
+            }
             TerminalEvent::Program(ProgramEvent::Query) => {
                 if let Some(handle) = self
                     .pane
@@ -1508,7 +1533,7 @@ impl MosaicTermApp {
             return;
         }
 
-        if self.pane.tui_overlay.is_active() {
+        if self.pane.tui_overlay.is_active() && !self.pane.tui_overlay.has_exited() {
             self.pane.tui_overlay.add_raw_output(&data);
             let reply = self.pane.tui_overlay.take_pty_replies();
             if !reply.is_empty() {
@@ -1535,20 +1560,7 @@ impl MosaicTermApp {
                         .collect();
                     self.append_output_lines(lines);
                 }
-            } else if !self.integrated_shell_ready() {
-                if data.windows(8).any(|window| window == b"\x1b[?1049h")
-                    || data.windows(6).any(|window| window == b"\x1b[?47h")
-                {
-                    self.pane.tui_overlay.note_alt_screen_enter();
-                }
-                if !self.pane.tui_overlay.in_grace_period()
-                    && self.pane.tui_overlay.saw_alt_screen()
-                    && (data.windows(8).any(|window| window == b"\x1b[?1049l")
-                        || data.windows(6).any(|window| window == b"\x1b[?47l"))
-                {
-                    self.finish_pending_block(None, false);
-                    self.pane.tui_overlay.mark_exited();
-                }
+                self.pane_focus_requested = true;
             }
         } else {
             let text = String::from_utf8_lossy(&data);
@@ -1656,12 +1668,13 @@ impl MosaicTermApp {
 
         self.pane.ssh_prompt_buffer.push_str(text);
         trim_output_tail(&mut self.pane.ssh_prompt_buffer);
-        if !self.pane.ssh_prompt_overlay.is_active() {
-            if let Some((prompt_type, message)) =
-                mosaicterm::ui::SshPromptOverlay::detect_ssh_prompt(&self.pane.ssh_prompt_buffer)
-            {
-                self.pane.ssh_prompt_overlay.show(prompt_type, message);
+        if self.pane.auth_prompt.is_none() {
+            if let Some((kind, message)) = mosaicterm::terminal::ssh_prompt::SshPromptType::detect(
+                &self.pane.ssh_prompt_buffer,
+            ) {
+                self.pane.auth_prompt = Some(auth::AuthPrompt::new(kind, &message));
                 self.pane.ssh_prompt_buffer.clear();
+                self.close_input_popups();
                 return true;
             }
         }
@@ -1778,9 +1791,14 @@ impl MosaicTermApp {
     }
 
     fn finish_pending_block(&mut self, exit_code: Option<i32>, shell_closed: bool) {
+        self.pane.auth_prompt = None;
         let Some(id) = self.pane.pending_block.take() else {
             return;
         };
+        if self.pane.tui_overlay.is_active() {
+            self.pane.tui_overlay.mark_exited();
+            self.pane_focus_requested = true;
+        }
         let elapsed = self
             .state_manager
             .last_command_time()
@@ -2544,20 +2562,9 @@ mod tests {
         poll_until(&mut app, |_| ready.exists());
         assert!(app.pane.tui_overlay.is_active());
 
-        let ctx = egui::Context::default();
-        for area in [egui::vec2(640.0, 420.0), egui::vec2(900.0, 660.0)] {
-            let _ = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, area)),
-                    ..Default::default()
-                },
-                |ui| {
-                    let ctx = ui.ctx().clone();
-                    app.pane.tui_overlay.render(&ctx, ui);
-                },
-            );
-            let new_size = app.pane.tui_overlay.take_pending_resize().unwrap();
-            MosaicTermApp::resize_session(&app.pty_manager, &mut app.pane, new_size);
+        for (width, height) in [(640.0, 420.0), (900.0, 660.0)] {
+            app.tui_viewport = [width, height];
+            app.resize_fullscreen(1.0);
         }
         let (rows, cols) = app.pane.pty_size.unwrap();
         let handle = app

@@ -915,6 +915,76 @@ impl ThemeManager {
         }
     }
 
+    /// Resolve the colors consumed by terminal views from the selected preset.
+    pub(crate) fn ui_theme(&self) -> Result<crate::models::config::Theme> {
+        use crate::models::config::{Color as UiColor, Theme as UiTheme};
+
+        fn convert(color: &Color) -> UiColor {
+            UiColor::new(color.r, color.g, color.b, color.a)
+        }
+
+        let colors = &self.current_theme()?.colors;
+        let mut theme = UiTheme::default();
+        if self.current_theme != "default-dark" {
+            theme.background = convert(&colors.background.primary);
+            theme.foreground = convert(&colors.text.primary);
+            theme.accent = convert(&colors.accent.primary);
+            theme.selection = convert(&colors.background.selected);
+            theme.success = convert(&colors.status.success);
+            theme.error = convert(&colors.status.error);
+            theme.warning = convert(&colors.status.warning);
+            theme.blocks.background = convert(&colors.background.secondary);
+            theme.blocks.header_background = convert(&colors.background.tertiary);
+            theme.blocks.border = convert(&colors.accent.border);
+            theme.blocks.command_text = theme.foreground.clone();
+            theme.blocks.output_text = theme.foreground.clone();
+            theme.blocks.prompt = theme.accent.clone();
+            theme.blocks.timestamp = convert(&colors.text.secondary);
+            theme.blocks.status_running = theme.warning.clone();
+            theme.blocks.status_completed = theme.success.clone();
+            theme.blocks.status_failed = theme.error.clone();
+            theme.blocks.status_cancelled = theme.warning.clone();
+            theme.blocks.status_pending = convert(&colors.text.secondary);
+            theme.blocks.status_tui = theme.accent.clone();
+            theme.blocks.hover_border = theme.accent.clone();
+            theme.blocks.selected_border = theme.accent.clone();
+            theme.input.background = convert(&colors.background.tertiary);
+            theme.input.text = theme.foreground.clone();
+            theme.input.placeholder = convert(&colors.text.secondary);
+            theme.input.cursor = theme.accent.clone();
+            theme.input.border = convert(&colors.accent.border);
+            theme.input.focused_border = theme.accent.clone();
+            theme.input.prompt = theme.foreground.clone();
+            theme.status_bar.background = convert(&colors.background.secondary);
+            theme.status_bar.text = theme.foreground.clone();
+            theme.status_bar.path = theme.foreground.clone();
+            theme.status_bar.branch = theme.foreground.clone();
+            theme.status_bar.environment = theme.foreground.clone();
+            theme.status_bar.ssh_indicator = theme.foreground.clone();
+            theme.status_bar.border = convert(&colors.accent.border);
+        }
+        let ansi = &colors.ansi_colors;
+        theme.ansi = crate::models::config::AnsiColors {
+            black: convert(&ansi.black),
+            red: convert(&ansi.red),
+            green: convert(&ansi.green),
+            yellow: convert(&ansi.yellow),
+            blue: convert(&ansi.blue),
+            magenta: convert(&ansi.magenta),
+            cyan: convert(&ansi.cyan),
+            white: convert(&ansi.white),
+            bright_black: convert(&ansi.bright_black),
+            bright_red: convert(&ansi.bright_red),
+            bright_green: convert(&ansi.bright_green),
+            bright_yellow: convert(&ansi.bright_yellow),
+            bright_blue: convert(&ansi.bright_blue),
+            bright_magenta: convert(&ansi.bright_magenta),
+            bright_cyan: convert(&ansi.bright_cyan),
+            bright_white: convert(&ansi.bright_white),
+        };
+        Ok(theme)
+    }
+
     /// Apply a specific color scheme preset
     pub fn apply_color_scheme(&mut self, scheme_name: &str) -> Result<()> {
         match scheme_name {

@@ -635,7 +635,7 @@ impl Default for KeyBindingsConfig {
 
 /// RGBA color representation
 /// Can be deserialized from either a hex string ("#RRGGBB" or "#RRGGBBAA") or a struct with r, g, b, a fields
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Color {
     pub r: f32,
     pub g: f32,

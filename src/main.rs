@@ -200,7 +200,7 @@ fn load_configuration(args: &AppArgs) -> Result<RuntimeConfig> {
     // Apply command-line theme override
     if let Some(theme_name) = &args.theme {
         debug!("Applying theme override: {}", theme_name);
-        if let Err(e) = runtime_config.theme_manager_mut().set_theme(theme_name) {
+        if let Err(e) = runtime_config.override_theme(theme_name) {
             warn!("Failed to apply theme '{}': {}", theme_name, e);
         }
     }

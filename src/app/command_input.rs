@@ -149,6 +149,10 @@ pub(super) struct HistorySearch {
 }
 
 impl MosaicTermApp {
+    pub(super) fn input_has_selection(&self) -> bool {
+        !self.pane.input.edit.selected().is_empty()
+    }
+
     pub(super) fn setup_input(&mut self, waker: Waker) {
         self.suggestions.reply.set_waker(waker.clone());
         self.history_search.reply.set_waker(waker);
@@ -372,6 +376,11 @@ impl MosaicTermApp {
             _ => return false,
         }
         true
+    }
+
+    pub(super) fn run_command_again(&mut self, command: String) {
+        self.pane.input.replace(command);
+        self.submit(false);
     }
 
     pub(super) fn submit(&mut self, plain: bool) {
