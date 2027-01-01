@@ -19,7 +19,7 @@ theme_name = "default-dark"
 | `default-light` | Clean light theme for daytime use |
 | `high-contrast` | High contrast theme for accessibility |
 
-MosaicTerm's active UI palette comes from the `[ui.theme]` section in your config file. The defaults match the dark theme described below. The `ThemeManager` API also provides three built-in preset themes and JSON import/export for programmatic use; `theme_name` (and the `--theme` CLI flag) validates/selects a manager preset, while rendered UI colors are read from `[ui.theme]` overrides.
+Rune views use the palette selected by `ui.theme_name`. Individual values in `[ui.theme]` override that palette. The `--theme` flag applies a built-in UI palette for the current run. Theme edits to the loaded file take effect in the open window.
 
 ## Customizing Colors
 
@@ -40,7 +40,7 @@ selection = "#264060"
 
 ### ANSI Terminal Colors
 
-Override the 16 standard ANSI colors used for command output:
+Override the 16 standard ANSI colors used for command blocks and fullscreen programs:
 
 ```toml
 [ui.theme.ansi]
@@ -113,7 +113,13 @@ border = "#505064"
 
 ## ANSI Color Scheme Presets
 
-The theme manager supports popular color scheme presets that can be applied programmatically. These modify the ANSI colors of the current theme:
+Set `ansi_preset` in `[ui]` to choose the 16 ANSI colors independently of the window theme. Per-color overrides under `[ui.theme.ansi]` take precedence.
+
+```toml
+[ui]
+theme_name = "default-dark"
+ansi_preset = "monokai"
+```
 
 - **Monokai** -- Classic Monokai Pro colors
 - **Solarized Dark** -- Ethan Schoonover's Solarized (dark variant)

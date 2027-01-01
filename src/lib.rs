@@ -25,7 +25,7 @@
 //!
 //! ### UI Components
 //!
-//! - [`ui`] - Rendering components (blocks, input, viewport, scroll)
+//! - The desktop binary renders command blocks, prompts and panes with Rune.
 //! - [`completion`] - Command and path completion logic
 //!
 //! ### Utilities
@@ -56,7 +56,7 @@
 //!
 //! MosaicTerm uses a hybrid threading model:
 //!
-//! - **Main Thread:** Runs the `egui` UI loop (60 FPS)
+//! - **Main Thread:** Runs the Rune event loop and commits views when state changes
 //! - **PTY Reader Threads:** Read output from PTY processes (blocking I/O)
 //! - **PTY Writer Threads:** Write input to PTY processes (blocking I/O)
 //!
@@ -105,9 +105,6 @@ pub use terminal::{Terminal, TerminalFactory, TerminalState};
 pub mod ansi;
 pub mod commands;
 pub mod execution;
-
-// UI modules
-pub mod ui;
 
 // Model modules
 pub mod models;

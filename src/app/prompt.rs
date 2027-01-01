@@ -3,86 +3,64 @@
 //! Handles the construction and updating of the terminal prompt display,
 //! including environment contexts, git information, and SSH session state.
 
-use eframe::egui;
 use mosaicterm::config::prompt::{EnvPromptContext, PromptFormatter, PromptSegment};
-use mosaicterm::models::config::PromptStyle;
+use mosaicterm::models::config::{Color, PromptStyle, Theme};
 use mosaicterm::state_manager::StateManager;
 use mosaicterm::terminal::Terminal;
-use mosaicterm::ui::UiColors;
+use rune::text::Span;
+use rune::{text, El, TextStyle};
+
+use super::blocks::color;
 use tracing::debug;
 
-/// Lay out the prompt as a single bounded line so long paths leave room for
-/// command entry. Returns the galley so callers can align it with the input.
-pub(super) fn layout_bounded_prompt(
-    ui: &egui::Ui,
+/// Keep the prompt on the editor's baseline and elide long paths within its width budget.
+pub(super) fn label(
     segments: &[PromptSegment],
     fallback: &str,
-    font_size: f32,
-    colors: &UiColors,
-    max_width: f32,
-) -> std::sync::Arc<egui::text::Galley> {
-    let font = egui::FontId::monospace(font_size);
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = max_width;
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-
+    font: TextStyle,
+    theme: &Theme,
+) -> El {
     if segments.is_empty() {
-        job.append(
-            fallback,
-            0.0,
-            egui::TextFormat {
-                font_id: font.clone(),
-                color: colors.foreground,
-                ..Default::default()
-            },
-        );
+        return text(fallback)
+            .font(font)
+            .color(color(&theme.input.prompt))
+            .truncate();
     }
-
+    let mut content = String::new();
+    let mut spans = Vec::new();
     for (index, segment) in segments.iter().enumerate() {
-        job.append(
-            &segment.text,
-            0.0,
-            egui::TextFormat {
-                font_id: font.clone(),
-                color: segment.fg,
-                background: segment.bg.unwrap_or(egui::Color32::TRANSPARENT),
-                ..Default::default()
-            },
-        );
-
-        if let (Some(background), Some(separator)) = (segment.bg, segment.separator) {
-            let next_background = segments
+        let start = content.len();
+        content.push_str(segment.text.trim_end_matches('\n'));
+        if start != content.len() {
+            spans.push(Span {
+                color: Some(if segments.len() == 1 && segment.bg.is_none() {
+                    color(&theme.input.prompt)
+                } else {
+                    color(&segment.fg)
+                }),
+                bg: segment.bg.as_ref().map(color),
+                weight: segment.bold.then_some(700.0),
+                ..Span::new(start, content.len())
+            });
+        }
+        if let (Some(background), Some(separator)) = (&segment.bg, segment.separator) {
+            let next = segments
                 .get(index + 1)
-                .and_then(|segment| segment.bg)
-                .unwrap_or(colors.background);
-            job.append(
-                &separator.to_string(),
-                0.0,
-                egui::TextFormat {
-                    font_id: font.clone(),
-                    color: background,
-                    background: next_background,
-                    ..Default::default()
-                },
+                .and_then(|segment| segment.bg.as_ref());
+            let start = content.len();
+            content.push(separator);
+            spans.push(
+                Span::new(start, content.len())
+                    .color(color(background))
+                    .bg(color(next.unwrap_or(&theme.input.background)), 0.0),
             );
         }
     }
-
-    ui.fonts_mut(|fonts| fonts.layout_job(job))
-}
-
-/// Leave room for command entry even when the prompt contains a long path.
-pub(super) fn render_bounded_prompt(
-    ui: &mut egui::Ui,
-    segments: &[PromptSegment],
-    fallback: &str,
-    font_size: f32,
-    colors: &UiColors,
-) {
-    let max_width = (ui.available_width() * 0.55).max(80.0);
-    let galley = layout_bounded_prompt(ui, segments, fallback, font_size, colors, max_width);
-    ui.add(egui::Label::new(galley).selectable(false));
+    text(content)
+        .font(font)
+        .spans(spans)
+        .single_line()
+        .truncate()
 }
 
 /// Build the rendered prompt as styled segments.
@@ -100,7 +78,7 @@ pub fn build_prompt_segments(
             debug!("Using remote SSH prompt: '{}'", remote_prompt);
             return vec![PromptSegment {
                 text: remote_prompt.to_string(),
-                fg: egui::Color32::from_rgb(180, 180, 200),
+                fg: Color::from_rgb8(180, 180, 200),
                 bg: None,
                 bold: false,
                 separator: None,
@@ -109,7 +87,7 @@ pub fn build_prompt_segments(
             let host = extract_remote_label(cmd);
             return vec![PromptSegment {
                 text: format!("[{}] $ ", host),
-                fg: egui::Color32::from_rgb(180, 180, 200),
+                fg: Color::from_rgb8(180, 180, 200),
                 bg: None,
                 bold: false,
                 separator: None,
@@ -173,7 +151,7 @@ pub fn build_prompt_segments(
 
                 vec![PromptSegment {
                     text: format!("{}{}{}", left_context, base_prompt, right_context),
-                    fg: egui::Color32::from_rgb(180, 180, 200),
+                    fg: Color::from_rgb8(180, 180, 200),
                     bg: None,
                     bold: false,
                     separator: None,
@@ -199,7 +177,7 @@ pub fn build_prompt_segments(
     } else {
         vec![PromptSegment {
             text: "$ ".to_string(),
-            fg: egui::Color32::from_rgb(180, 180, 200),
+            fg: Color::from_rgb8(180, 180, 200),
             bg: None,
             bold: false,
             separator: None,

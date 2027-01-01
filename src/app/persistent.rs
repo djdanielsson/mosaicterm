@@ -1,6 +1,10 @@
 use super::pane_tree::{SavedLayout, SplitAxis};
 use super::{AsyncRequest, MosaicTermApp, PaneSession, ShellLaunch};
-use eframe::egui;
+use rune::{col, row, text, text_input, El, ScrollSpec, TextEdit, Tx};
+
+use super::blocks::color;
+use super::command_input::COMMAND_INPUT;
+use super::view::{button, dialog};
 use mosaicterm::error::Result;
 use mosaicterm::models::{CommandBlock, OutputLine};
 use mosaicterm::session::persistent::{PersistentSession, SessionHost, SessionSnapshot};
@@ -10,7 +14,7 @@ use std::path::PathBuf;
 #[derive(Default)]
 pub(super) struct SessionPanel {
     pub open: bool,
-    host: String,
+    host: TextEdit,
     listed: Vec<PersistentSession>,
     saved: Option<SavedLayout>,
     message: Option<String>,
@@ -137,20 +141,22 @@ impl MosaicTermApp {
 
     pub(super) fn open_sessions(&mut self) {
         if !self.sessions.open {
-            self.sessions.host = self
+            let host = self
                 .pane
                 .persistent
                 .as_ref()
                 .and_then(|session| session.host.ssh.clone())
                 .or_else(|| self.configured_host().ssh)
                 .unwrap_or_default();
+            self.sessions.host = TextEdit::new(host);
             self.sessions.open = true;
+            self.close_input_popups();
             self.refresh_sessions();
         }
     }
 
     fn listed_host(&self) -> SessionHost {
-        let host = self.sessions.host.trim();
+        let host = self.sessions.host.text.trim();
         SessionHost {
             ssh: (!host.is_empty()).then(|| host.to_owned()),
         }
@@ -173,61 +179,150 @@ impl MosaicTermApp {
         }
     }
 
-    pub(super) fn render_sessions(&mut self, ctx: &egui::Context) {
-        let mut open = self.sessions.open;
-        egui::Window::new("Sessions")
-            .open(&mut open)
-            .collapsible(false)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("SSH host");
-                    ui.add(egui::TextEdit::singleline(&mut self.sessions.host).hint_text("Local"));
-                    if ui
-                        .add_enabled(!self.sessions.listing, egui::Button::new("List sessions"))
-                        .clicked()
-                    {
-                        self.refresh_sessions();
-                    }
-                });
-                if let Some(message) = &self.sessions.message {
-                    ui.label(message);
-                }
-                if self.sessions.listing {
-                    ui.spinner();
-                }
-
-                let can_restore = self.sessions.saved.is_some()
-                    && self.pane.terminal.is_none()
-                    && !self.pane.initializing
-                    && self.pane_tree.pane_count() == 1
-                    && self.pane.persistent.is_none();
-                if can_restore && ui.button("Restore previous layout").clicked() {
-                    self.restore_saved_layout();
-                }
-
-                for session in self.sessions.listed.clone() {
-                    ui.horizontal(|ui| {
-                        ui.label(&session.name);
-                        if ui.button("Attach").clicked() {
-                            self.open_persistent(session.clone(), false);
-                        }
-                        if ui.button("End session").clicked() {
-                            self.end_session(session.clone());
-                        }
-                    });
-                }
-                if self.pane.terminal.is_none() && !self.pane.initializing {
-                    if let Some(session) = self.pane.persistent.clone() {
-                        if ui.button("Reconnect to this pane").clicked() {
-                            self.open_persistent(session, false);
-                        }
-                    }
-                }
-                if ui.button("New persistent shell").clicked() {
-                    self.open_persistent(PersistentSession::new(self.listed_host()), true);
+    pub(super) fn session_dialog(&self) -> El {
+        let font = self.terminal_font();
+        let theme = &self.runtime_config.config().ui.theme;
+        let host = text_input(&self.sessions.host, font)
+            .key("session-host")
+            .single_line()
+            .label("SSH host")
+            .placeholder("Local", color(&theme.input.placeholder))
+            .grow(1.0)
+            .min_w(0.0)
+            .padding(6.0)
+            .fill(color(&theme.input.background))
+            .color(color(&theme.input.text))
+            .on_edit(|app: &mut MosaicTermApp| &mut app.sessions.host)
+            .on_submit(|app: &mut MosaicTermApp, _| {
+                if !app.sessions.listing {
+                    app.refresh_sessions();
                 }
             });
-        self.sessions.open &= open;
+        let mut panel = col().w_full().gap(10.0).child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(text("SSH host").font(font).color(color(&theme.foreground)))
+                .child(host)
+                .child(
+                    button("list-sessions", "List sessions", theme, |app, _| {
+                        app.refresh_sessions()
+                    })
+                    .disabled(self.sessions.listing),
+                ),
+        );
+        if self.sessions.listing {
+            panel = panel.child(
+                text("Listing sessions…")
+                    .font(font)
+                    .color(color(&theme.foreground)),
+            );
+        }
+        if let Some(message) = &self.sessions.message {
+            panel = panel.child(
+                text(message.as_str())
+                    .font(font)
+                    .color(color(&theme.error))
+                    .wrap(),
+            );
+        }
+        let shell_absent = self.pane.terminal.is_none() && !self.pane.initializing;
+        if self.sessions.saved.is_some()
+            && shell_absent
+            && self.pane_tree.pane_count() == 1
+            && self.pane.persistent.is_none()
+        {
+            panel = panel.child(button(
+                "restore-layout",
+                "Restore previous layout",
+                theme,
+                |app, _| {
+                    app.restore_saved_layout();
+                },
+            ));
+        }
+
+        let mut list = col()
+            .key("session-list")
+            .w_full()
+            .max_h(240.0)
+            .gap(5.0)
+            .scroll(ScrollSpec::default());
+        for session in &self.sessions.listed {
+            let attach = session.clone();
+            let end = session.clone();
+            list = list.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .items_center()
+                    .child(
+                        text(session.name.as_str())
+                            .font(font)
+                            .color(color(&theme.foreground))
+                            .grow(1.0)
+                            .truncate(),
+                    )
+                    .child(button(
+                        format!("attach-{}", session.name),
+                        "Attach",
+                        theme,
+                        move |app, _| {
+                            app.open_persistent(attach.clone(), false);
+                        },
+                    ))
+                    .child(button(
+                        format!("end-{}", session.name),
+                        "End session",
+                        theme,
+                        move |app, _| {
+                            app.end_session(end.clone());
+                        },
+                    )),
+            );
+        }
+        panel = panel.child(list).child(button(
+            "new-session",
+            "New persistent shell",
+            theme,
+            |app, _| app.open_persistent(PersistentSession::new(app.listed_host()), true),
+        ));
+        if shell_absent {
+            if let Some(session) = self.pane.persistent.clone() {
+                panel = panel.child(button(
+                    "reconnect-session",
+                    "Reconnect to this pane",
+                    theme,
+                    move |app, _| {
+                        app.open_persistent(session.clone(), false);
+                    },
+                ));
+            } else {
+                panel = panel.child(button(
+                    "local-shell",
+                    "Use local shell",
+                    theme,
+                    |app, tx| {
+                        let cwd = Self::initial_working_dir(&app.runtime_config.config().terminal);
+                        app.launch_shell(cwd, ShellLaunch::Native);
+                        app.close_sessions(tx);
+                    },
+                ));
+            }
+        }
+        dialog(
+            "sessions-dialog",
+            "Sessions",
+            panel,
+            theme,
+            Self::close_sessions,
+        )
+    }
+
+    pub(super) fn close_sessions(&mut self, tx: &mut Tx) {
+        self.sessions.open = false;
+        tx.focus_when_shown(COMMAND_INPUT, false);
     }
 
     fn pane_for_session(&self, session: &PersistentSession) -> Option<String> {
@@ -325,19 +420,17 @@ impl MosaicTermApp {
         let Some(session) = self.state_manager.get_session_mut(&pane.session_id) else {
             return;
         };
-        if snapshot.alternate_screen {
-            if let Some(handle) = state
+        if snapshot.alternate_screen
+            && state
                 .terminal
                 .as_ref()
                 .and_then(|terminal| terminal.pty_handle())
-            {
-                state
-                    .tui_overlay
-                    .start("Reattached terminal".into(), handle.id.clone());
-                state.tui_overlay.note_alt_screen_enter();
-                let screen = snapshot.recent.replace('\n', "\r\n");
-                state.tui_overlay.add_raw_output(screen.as_bytes());
-            }
+                .is_some()
+        {
+            state.tui_overlay.start("Reattached terminal".into());
+            state.tui_overlay.note_alt_screen_enter();
+            let screen = snapshot.recent.replace('\n', "\r\n");
+            state.tui_overlay.add_raw_output(screen.as_bytes());
         }
         if !snapshot.recent.is_empty() {
             let mut block =

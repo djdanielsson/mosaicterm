@@ -3,7 +3,6 @@
 //! Manages visual themes, colors, and styling for the MosaicTerm interface.
 
 use crate::error::{Error, Result};
-use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -250,15 +249,6 @@ impl Color {
         )
     }
 
-    pub fn to_egui(&self) -> egui::Color32 {
-        egui::Color32::from_rgba_premultiplied(
-            (self.r.clamp(0.0, 1.0) * 255.0) as u8,
-            (self.g.clamp(0.0, 1.0) * 255.0) as u8,
-            (self.b.clamp(0.0, 1.0) * 255.0) as u8,
-            (self.a.clamp(0.0, 1.0) * 255.0) as u8,
-        )
-    }
-
     pub fn hex(&self) -> String {
         format!(
             "#{:02x}{:02x}{:02x}{:02x}",
@@ -275,15 +265,6 @@ pub enum SystemTheme {
     Light,
     Dark,
     Auto,
-}
-
-/// Colors for specific UI components
-#[derive(Debug, Clone)]
-pub struct ComponentColors {
-    pub background: egui::Color32,
-    pub border: egui::Color32,
-    pub text: egui::Color32,
-    pub accent: egui::Color32,
 }
 
 impl ThemeManager {
@@ -717,202 +698,74 @@ impl ThemeManager {
         Ok(theme_name)
     }
 
-    /// Apply the current theme to an egui context
-    pub fn apply_to_egui(&self, ctx: &egui::Context) -> Result<()> {
-        let theme = self.current_theme()?;
+    /// Resolve the colors consumed by terminal views from the selected preset.
+    pub(crate) fn ui_theme(&self) -> Result<crate::models::config::Theme> {
+        use crate::models::config::{Color as UiColor, Theme as UiTheme};
 
-        // Apply visual style
-        let mut style = (*ctx.global_style()).clone();
-
-        // Set overall theme mode
-        style.visuals.dark_mode = matches!(
-            theme.name.as_str(),
-            "Default Dark" | "High Contrast" | "default-dark" | "high-contrast"
-        );
-
-        // Apply background colors
-        style.visuals.window_fill = theme.colors.background.primary.to_egui();
-        style.visuals.panel_fill = theme.colors.background.secondary.to_egui();
-
-        // Apply text colors
-        style.visuals.override_text_color = Some(theme.colors.text.primary.to_egui());
-
-        // Apply widget styling
-        style.visuals.widgets.noninteractive.bg_fill = theme.colors.background.secondary.to_egui();
-        style.visuals.widgets.noninteractive.fg_stroke.color = theme.colors.text.primary.to_egui();
-
-        style.visuals.widgets.inactive.bg_fill = theme.colors.background.secondary.to_egui();
-        style.visuals.widgets.inactive.fg_stroke.color = theme.colors.text.primary.to_egui();
-
-        style.visuals.widgets.hovered.bg_fill = theme.colors.background.hover.to_egui();
-        style.visuals.widgets.hovered.fg_stroke.color = theme.colors.text.primary.to_egui();
-
-        style.visuals.widgets.active.bg_fill = theme.colors.background.selected.to_egui();
-        style.visuals.widgets.active.fg_stroke.color = theme.colors.text.primary.to_egui();
-
-        style.visuals.widgets.open.bg_fill = theme.colors.background.selected.to_egui();
-        style.visuals.widgets.open.fg_stroke.color = theme.colors.text.primary.to_egui();
-
-        // Apply selection colors
-        style.visuals.selection.bg_fill = theme.colors.accent.primary.to_egui();
-        style.visuals.selection.stroke.color = theme.colors.accent.secondary.to_egui();
-
-        // Apply hyperlink colors
-        style.visuals.hyperlink_color = theme.colors.accent.primary.to_egui();
-
-        // Apply window shadow
-        style.visuals.window_shadow = egui::epaint::Shadow {
-            offset: [0, 0],
-            blur: 8,
-            spread: 0,
-            color: egui::Color32::from_rgba_premultiplied(0, 0, 0, 40),
-        };
-
-        // Apply popup shadow
-        style.visuals.popup_shadow = style.visuals.window_shadow;
-
-        // Apply scrollbar styling
-        // Scrollbar colors are handled differently in newer egui versions
-        // These fields may not be available or may have different names
-
-        // Apply spacing
-        style.spacing.item_spacing = egui::vec2(8.0, 4.0);
-        style.spacing.button_padding = egui::vec2(8.0, 4.0);
-        style.spacing.menu_margin = egui::Margin::same(6);
-        style.spacing.indent = 18.0;
-
-        // Apply font settings
-        let mono_font = egui::FontId::monospace(theme.typography.terminal_size);
-        let prop_font = egui::FontId::proportional(theme.typography.ui_size);
-
-        style
-            .text_styles
-            .insert(egui::TextStyle::Monospace, mono_font);
-        style
-            .text_styles
-            .insert(egui::TextStyle::Body, prop_font.clone());
-        style
-            .text_styles
-            .insert(egui::TextStyle::Button, prop_font.clone());
-        style.text_styles.insert(
-            egui::TextStyle::Heading,
-            egui::FontId::proportional(theme.typography.heading_size),
-        );
-
-        ctx.set_global_style(style);
-
-        Ok(())
-    }
-
-    /// Create a color scheme for terminal output
-    pub fn create_terminal_color_scheme(&self) -> Result<crate::ui::text::ColorScheme> {
-        let theme = self.current_theme()?;
-
-        let mut ansi_colors = HashMap::new();
-
-        // Basic ANSI colors
-        ansi_colors.insert(
-            crate::terminal::ansi_parser::AnsiColor::Black,
-            theme.colors.ansi_colors.black.to_egui(),
-        );
-        ansi_colors.insert(
-            crate::terminal::ansi_parser::AnsiColor::Red,
-            theme.colors.ansi_colors.red.to_egui(),
-        );
-        ansi_colors.insert(
-            crate::terminal::ansi_parser::AnsiColor::Green,
-            theme.colors.ansi_colors.green.to_egui(),
-        );
-        ansi_colors.insert(
-            crate::terminal::ansi_parser::AnsiColor::Yellow,
-            theme.colors.ansi_colors.yellow.to_egui(),
-        );
-        ansi_colors.insert(
-            crate::terminal::ansi_parser::AnsiColor::Blue,
-            theme.colors.ansi_colors.blue.to_egui(),
-        );
-        ansi_colors.insert(
-            crate::terminal::ansi_parser::AnsiColor::Magenta,
-            theme.colors.ansi_colors.magenta.to_egui(),
-        );
-        ansi_colors.insert(
-            crate::terminal::ansi_parser::AnsiColor::Cyan,
-            theme.colors.ansi_colors.cyan.to_egui(),
-        );
-        ansi_colors.insert(
-            crate::terminal::ansi_parser::AnsiColor::White,
-            theme.colors.ansi_colors.white.to_egui(),
-        );
-
-        // Bright ANSI colors
-        ansi_colors.insert(
-            crate::terminal::ansi_parser::AnsiColor::BrightBlack,
-            theme.colors.ansi_colors.bright_black.to_egui(),
-        );
-        ansi_colors.insert(
-            crate::terminal::ansi_parser::AnsiColor::BrightRed,
-            theme.colors.ansi_colors.bright_red.to_egui(),
-        );
-        ansi_colors.insert(
-            crate::terminal::ansi_parser::AnsiColor::BrightGreen,
-            theme.colors.ansi_colors.bright_green.to_egui(),
-        );
-        ansi_colors.insert(
-            crate::terminal::ansi_parser::AnsiColor::BrightYellow,
-            theme.colors.ansi_colors.bright_yellow.to_egui(),
-        );
-        ansi_colors.insert(
-            crate::terminal::ansi_parser::AnsiColor::BrightBlue,
-            theme.colors.ansi_colors.bright_blue.to_egui(),
-        );
-        ansi_colors.insert(
-            crate::terminal::ansi_parser::AnsiColor::BrightMagenta,
-            theme.colors.ansi_colors.bright_magenta.to_egui(),
-        );
-        ansi_colors.insert(
-            crate::terminal::ansi_parser::AnsiColor::BrightCyan,
-            theme.colors.ansi_colors.bright_cyan.to_egui(),
-        );
-        ansi_colors.insert(
-            crate::terminal::ansi_parser::AnsiColor::BrightWhite,
-            theme.colors.ansi_colors.bright_white.to_egui(),
-        );
-
-        Ok(crate::ui::text::ColorScheme {
-            default_text: theme.colors.text.primary.to_egui(),
-            default_background: theme.colors.background.primary.to_egui(),
-            ansi_colors,
-            custom_colors: HashMap::new(),
-        })
-    }
-
-    /// Get theme colors for UI components
-    pub fn get_component_colors(&self, component: &str) -> Result<ComponentColors> {
-        let theme = self.current_theme()?;
-
-        match component {
-            "command_block" => Ok(ComponentColors {
-                background: theme.colors.background.secondary.to_egui(),
-                border: theme.colors.background.tertiary.to_egui(),
-                text: theme.colors.text.primary.to_egui(),
-                accent: theme.colors.accent.primary.to_egui(),
-            }),
-            "input_prompt" => Ok(ComponentColors {
-                background: theme.colors.background.secondary.to_egui(),
-                border: theme.colors.accent.primary.to_egui(),
-                text: theme.colors.text.primary.to_egui(),
-                accent: theme.colors.accent.secondary.to_egui(),
-            }),
-            "status_bar" => Ok(ComponentColors {
-                background: theme.colors.background.tertiary.to_egui(),
-                border: theme.colors.background.hover.to_egui(),
-                text: theme.colors.text.secondary.to_egui(),
-                accent: theme.colors.status.success.to_egui(),
-            }),
-            _ => Err(Error::UnknownComponent {
-                component: component.to_string(),
-            }),
+        fn convert(color: &Color) -> UiColor {
+            UiColor::new(color.r, color.g, color.b, color.a)
         }
+
+        let colors = &self.current_theme()?.colors;
+        let mut theme = UiTheme::default();
+        if self.current_theme != "default-dark" {
+            theme.background = convert(&colors.background.primary);
+            theme.foreground = convert(&colors.text.primary);
+            theme.accent = convert(&colors.accent.primary);
+            theme.selection = convert(&colors.background.selected);
+            theme.success = convert(&colors.status.success);
+            theme.error = convert(&colors.status.error);
+            theme.warning = convert(&colors.status.warning);
+            theme.blocks.background = convert(&colors.background.secondary);
+            theme.blocks.header_background = convert(&colors.background.tertiary);
+            theme.blocks.border = convert(&colors.accent.border);
+            theme.blocks.command_text = theme.foreground.clone();
+            theme.blocks.output_text = theme.foreground.clone();
+            theme.blocks.prompt = theme.accent.clone();
+            theme.blocks.timestamp = convert(&colors.text.secondary);
+            theme.blocks.status_running = theme.warning.clone();
+            theme.blocks.status_completed = theme.success.clone();
+            theme.blocks.status_failed = theme.error.clone();
+            theme.blocks.status_cancelled = theme.warning.clone();
+            theme.blocks.status_pending = convert(&colors.text.secondary);
+            theme.blocks.status_tui = theme.accent.clone();
+            theme.blocks.hover_border = theme.accent.clone();
+            theme.blocks.selected_border = theme.accent.clone();
+            theme.input.background = convert(&colors.background.tertiary);
+            theme.input.text = theme.foreground.clone();
+            theme.input.placeholder = convert(&colors.text.secondary);
+            theme.input.cursor = theme.accent.clone();
+            theme.input.border = convert(&colors.accent.border);
+            theme.input.focused_border = theme.accent.clone();
+            theme.input.prompt = theme.foreground.clone();
+            theme.status_bar.background = convert(&colors.background.secondary);
+            theme.status_bar.text = theme.foreground.clone();
+            theme.status_bar.path = theme.foreground.clone();
+            theme.status_bar.branch = theme.foreground.clone();
+            theme.status_bar.environment = theme.foreground.clone();
+            theme.status_bar.ssh_indicator = theme.foreground.clone();
+            theme.status_bar.border = convert(&colors.accent.border);
+        }
+        let ansi = &colors.ansi_colors;
+        theme.ansi = crate::models::config::AnsiColors {
+            black: convert(&ansi.black),
+            red: convert(&ansi.red),
+            green: convert(&ansi.green),
+            yellow: convert(&ansi.yellow),
+            blue: convert(&ansi.blue),
+            magenta: convert(&ansi.magenta),
+            cyan: convert(&ansi.cyan),
+            white: convert(&ansi.white),
+            bright_black: convert(&ansi.bright_black),
+            bright_red: convert(&ansi.bright_red),
+            bright_green: convert(&ansi.bright_green),
+            bright_yellow: convert(&ansi.bright_yellow),
+            bright_blue: convert(&ansi.bright_blue),
+            bright_magenta: convert(&ansi.bright_magenta),
+            bright_cyan: convert(&ansi.bright_cyan),
+            bright_white: convert(&ansi.bright_white),
+        };
+        Ok(theme)
     }
 
     /// Apply a specific color scheme preset
@@ -1372,16 +1225,28 @@ mod tests {
     }
 
     #[test]
-    fn test_get_component_colors() {
-        let manager = ThemeManager::new();
-
-        // Test known components
-        assert!(manager.get_component_colors("command_block").is_ok());
-        assert!(manager.get_component_colors("input_prompt").is_ok());
-        assert!(manager.get_component_colors("status_bar").is_ok());
-
-        // Unknown component
-        assert!(manager.get_component_colors("unknown_component").is_err());
+    fn built_in_ui_palettes_and_ansi_presets_resolve() {
+        let dark = ThemeManager::new().ui_theme().unwrap();
+        let mut manager = ThemeManager::new();
+        manager.set_theme("default-light").unwrap();
+        let light = manager.ui_theme().unwrap();
+        assert_ne!(dark.background, light.background);
+        assert_ne!(dark.input.background, light.input.background);
+        manager.set_theme("high-contrast").unwrap();
+        let contrast = manager.ui_theme().unwrap();
+        assert_ne!(contrast.background, dark.background);
+        for preset in [
+            "monokai",
+            "solarized_dark",
+            "solarized_light",
+            "dracula",
+            "nord",
+        ] {
+            manager.apply_color_scheme(preset).unwrap();
+            let themed = manager.ui_theme().unwrap();
+            assert_ne!(themed.ansi.red, contrast.ansi.red);
+            assert_eq!(themed.background, contrast.background);
+        }
     }
 
     #[test]
@@ -1422,17 +1287,6 @@ mod tests {
         assert_eq!(color.g, 128.0 / 255.0);
         assert_eq!(color.b, 64.0 / 255.0);
         assert_eq!(color.a, 200.0 / 255.0);
-    }
-
-    #[test]
-    fn test_color_to_egui() {
-        let color = Color::from_rgb(255, 128, 64);
-        let egui_color = color.to_egui();
-
-        // Verify conversion
-        assert_eq!(egui_color.r(), 255);
-        assert_eq!(egui_color.g(), 128);
-        assert_eq!(egui_color.b(), 64);
     }
 
     #[test]

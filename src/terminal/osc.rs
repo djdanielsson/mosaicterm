@@ -26,6 +26,7 @@ pub enum TerminalEvent {
     Shell(ShellMark),
     Directory(PathBuf),
     Program(ProgramEvent),
+    AlternateScreen(bool),
     Reset,
 }
 
@@ -35,6 +36,7 @@ enum State {
     Ground,
     Escape,
     Osc,
+    Csi,
     OscEscape,
     OtherString,
     OtherStringEscape,
@@ -58,6 +60,30 @@ impl TerminalEventParser {
             }
             self.state = match (&self.state, byte) {
                 (State::Ground, 0x1b) | (State::Escape, 0x1b) => State::Escape,
+                (State::Escape, b'[') => {
+                    self.payload.clear();
+                    State::Csi
+                }
+                (State::Csi, 0x1b) => State::Escape,
+                (State::Csi, 0x40..=0x7e) => {
+                    if matches!(byte, b'h' | b'l')
+                        && self.payload.starts_with(b"?")
+                        && self.payload[1..]
+                            .split(|&byte| byte == b';')
+                            .any(|mode| matches!(mode, b"47" | b"1047" | b"1049"))
+                    {
+                        events.push((index + 1, TerminalEvent::AlternateScreen(byte == b'h')));
+                    }
+                    State::Ground
+                }
+                (State::Csi, _) => {
+                    if self.payload.len() < 64 {
+                        self.payload.push(byte);
+                        State::Csi
+                    } else {
+                        State::Ground
+                    }
+                }
                 (State::Escape, b']') => {
                     self.payload.clear();
                     State::Osc

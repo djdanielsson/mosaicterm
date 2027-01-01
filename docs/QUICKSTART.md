@@ -35,7 +35,7 @@ Expand-Archive mosaicterm-windows-*.zip
 
 ### Build from Source
 
-Requires Rust 1.95+ stable.
+Requires Rust 1.99 or newer. Rune loads Linux desktop libraries at runtime, so a headless build does not need X11 or Wayland headers.
 
 ```bash
 git clone https://github.com/djdanielsson/mosaicterm.git
@@ -120,6 +120,7 @@ See the [Configuration Reference](CONFIGURATION.md) for all options and [Termina
 | `Ctrl+Shift+E` | Split pane down |
 | `Ctrl+Shift+W` | Close pane |
 | `Ctrl+Shift+Arrows` | Navigate panes |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Focus the next or previous pane |
 | `Double-Escape` | Exit TUI overlay (vim, top, etc.) |
 
 ## TUI Apps

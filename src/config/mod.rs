@@ -65,6 +65,9 @@ pub struct UiConfig {
     /// UI theme name (for preset selection)
     pub theme_name: String,
 
+    /// Optional preset for the 16 ANSI palette entries.
+    pub ansi_preset: Option<String>,
+
     /// Custom theme colors (overrides theme_name if specified)
     #[serde(default)]
     pub theme: crate::models::config::Theme,
@@ -89,6 +92,7 @@ impl Default for UiConfig {
             font_size: 12,
             scrollback_lines: 100000, // Increased for unlimited output
             theme_name: "default-dark".to_string(),
+            ansi_preset: None,
             theme: crate::models::config::Theme::default(),
             smooth_scrolling: true,
             animation_duration_ms: 200,
@@ -379,6 +383,7 @@ pub struct RuntimeConfig {
     shell_manager: ShellManager,
     /// Configuration file path
     config_path: Option<PathBuf>,
+    theme_override: Option<String>,
 }
 
 impl RuntimeConfig {
@@ -391,16 +396,21 @@ impl RuntimeConfig {
         shell_manager.detect_current_shell()?;
 
         // Load configuration
-        let config = loader::ConfigLoader::load()?;
+        let mut loader = loader::ConfigLoader::new();
+        let config = loader.load_config(loader::LoadOptions::default())?;
 
         // Apply current theme
-        theme_manager.set_theme(&config.ui.theme_name).unwrap_or(());
+        theme_manager.set_theme(&config.ui.theme_name)?;
+        if let Some(preset) = &config.ui.ansi_preset {
+            theme_manager.apply_color_scheme(preset)?;
+        }
 
         let runtime_config = Self {
             config,
             theme_manager,
             shell_manager,
-            config_path: None,
+            config_path: loader.current_path().map(Path::to_path_buf),
+            theme_override: None,
         };
 
         // Validate the runtime configuration
@@ -420,6 +430,7 @@ impl RuntimeConfig {
             theme_manager,
             shell_manager,
             config_path: None,
+            theme_override: None,
         }
     }
 
@@ -428,17 +439,10 @@ impl RuntimeConfig {
         let mut theme_manager = ThemeManager::new();
         let shell_manager = ShellManager::new();
 
-        let content = std::fs::read_to_string(path)?;
-        let format = utils::get_config_format(path);
-        let config: Config = match format {
-            Some(loader::ConfigFormat::Json) => serde_json::from_str(&content)?,
-            #[cfg(feature = "yaml")]
-            Some(loader::ConfigFormat::Yaml) => serde_yaml::from_str(&content)?,
-            _ => toml::from_str(&content)?,
-        };
-
-        if let Err(e) = theme_manager.set_theme(&config.ui.theme_name) {
-            tracing::warn!("Failed to apply theme '{}': {}", config.ui.theme_name, e);
+        let config = loader::ConfigLoader::read_path(path)?;
+        theme_manager.set_theme(&config.ui.theme_name)?;
+        if let Some(preset) = &config.ui.ansi_preset {
+            theme_manager.apply_color_scheme(preset)?;
         }
 
         let runtime_config = Self {
@@ -446,6 +450,7 @@ impl RuntimeConfig {
             theme_manager,
             shell_manager,
             config_path: Some(path.to_path_buf()),
+            theme_override: None,
         };
         runtime_config.validate()?;
         Ok(runtime_config)
@@ -491,28 +496,52 @@ impl RuntimeConfig {
         &mut self.shell_manager
     }
 
-    /// Set configuration and apply changes
+    /// Path of the loaded configuration, if one was found.
+    pub fn config_path(&self) -> Option<&Path> {
+        self.config_path.as_deref()
+    }
+
+    /// Apply an explicit startup theme. The override also applies to later reloads.
+    pub fn override_theme(&mut self, name: &str) -> crate::Result<()> {
+        let name = match name {
+            "dark" => "default-dark",
+            "light" => "default-light",
+            name => name,
+        };
+        let mut manager = self.theme_manager.clone();
+        manager.set_theme(name)?;
+        if let Some(preset) = &self.config.ui.ansi_preset {
+            manager.apply_color_scheme(preset)?;
+        }
+        self.config.ui.theme = manager.ui_theme()?;
+        self.config.ui.theme_name = name.into();
+        self.theme_manager = manager;
+        self.theme_override = Some(name.into());
+        Ok(())
+    }
+
+    /// Set configuration and apply changes only once validation succeeds.
     pub fn set_config(&mut self, config: Config) -> Result<(), Box<dyn std::error::Error>> {
-        self.config = config;
-
-        // Apply theme changes
-        self.theme_manager.set_theme(&self.config.ui.theme_name)?;
-
+        let mut next = self.clone();
+        next.theme_manager = ThemeManager::new();
+        next.theme_manager.set_theme(&config.ui.theme_name)?;
+        if let Some(preset) = &config.ui.ansi_preset {
+            next.theme_manager.apply_color_scheme(preset)?;
+        }
+        next.config = config;
+        if let Some(name) = self.theme_override.as_deref() {
+            next.override_theme(name)?;
+        }
+        next.validate()?;
+        *self = next;
         Ok(())
     }
 
     /// Reload configuration from the stored file path
     pub fn reload(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        if let Some(path) = &self.config_path.clone() {
-            let content = std::fs::read_to_string(path)?;
-            let format = utils::get_config_format(path);
-            let new_config: Config = match format {
-                Some(loader::ConfigFormat::Json) => serde_json::from_str(&content)?,
-                #[cfg(feature = "yaml")]
-                Some(loader::ConfigFormat::Yaml) => serde_yaml::from_str(&content)?,
-                _ => toml::from_str(&content)?,
-            };
-            self.set_config(new_config)?;
+        if let Some(path) = &self.config_path {
+            let config = loader::ConfigLoader::read_path(path)?;
+            self.set_config(config)?;
         }
         Ok(())
     }
@@ -628,6 +657,7 @@ pub mod utils {
             },
             // Use overlay theme, falling back to base theme
             theme: overlay.theme,
+            ansi_preset: overlay.ansi_preset.or(base.ansi_preset),
             smooth_scrolling: overlay.smooth_scrolling,
             animation_duration_ms: if overlay.animation_duration_ms == 0 {
                 base.animation_duration_ms

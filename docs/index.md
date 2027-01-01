@@ -2,7 +2,7 @@
 
 ![MosaicTerm](assets/screenshots/main.png)
 
-A modern terminal emulator that groups commands and their outputs into discrete, scrollable blocks. Built in Rust with [egui](https://github.com/emilk/egui).
+A modern terminal emulator that groups commands and their outputs into discrete, scrollable blocks. Built in Rust with [Rune](https://github.com/anomalyco/rune).
 
 ## Highlights
 
@@ -24,7 +24,7 @@ cd mosaicterm
 cargo run --release
 ```
 
-Requires Rust 1.95+.
+Requires Rust 1.99 or newer.
 
 ## Documentation
 
@@ -46,13 +46,9 @@ Requires Rust 1.95+.
 
 ![Right-click context menu on a command block](assets/screenshots/context-menu.png)
 
-### History search
-
-![Ctrl+R history search popup](assets/screenshots/history-search.png)
-
 ### Fullscreen TUI overlay
 
-![Top running in the fullscreen TUI overlay](assets/screenshots/tui-overlay.png)
+![Rune fullscreen terminal grid with ANSI colors and a block cursor](assets/screenshots/tui-overlay.png)
 
 ## Source
 

@@ -1,63 +1,11 @@
-//! Fullscreen TUI application overlay
-//!
-//! This module provides a fullscreen overlay for running interactive TUI applications
-//! like vim, htop, top, etc. The overlay captures all input and renders a virtual
-//! terminal screen buffer with ANSI color and cursor positioning support.
+//! Fullscreen terminal screen state and optional Ghostty VT backend.
 
-use eframe::egui;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct AnsiColor {
-    r: u8,
-    g: u8,
-    b: u8,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenColor {
+    Default,
+    Indexed(u8),
+    Rgb(u8, u8, u8),
 }
-
-impl AnsiColor {
-    const fn rgb(r: u8, g: u8, b: u8) -> Self {
-        Self { r, g, b }
-    }
-
-    fn to_color32(self) -> egui::Color32 {
-        egui::Color32::from_rgb(self.r, self.g, self.b)
-    }
-
-    fn from_256(idx: u8) -> Self {
-        match idx {
-            0 => Self::rgb(0, 0, 0),
-            1 => Self::rgb(205, 0, 0),
-            2 => Self::rgb(0, 205, 0),
-            3 => Self::rgb(205, 205, 0),
-            4 => Self::rgb(0, 0, 238),
-            5 => Self::rgb(205, 0, 205),
-            6 => Self::rgb(0, 205, 205),
-            7 => Self::rgb(229, 229, 229),
-            8 => Self::rgb(127, 127, 127),
-            9 => Self::rgb(255, 0, 0),
-            10 => Self::rgb(0, 255, 0),
-            11 => Self::rgb(255, 255, 0),
-            12 => Self::rgb(92, 92, 255),
-            13 => Self::rgb(255, 0, 255),
-            14 => Self::rgb(0, 255, 255),
-            15 => Self::rgb(255, 255, 255),
-            16..=231 => {
-                let idx = idx - 16;
-                let r = (idx / 36) % 6;
-                let g = (idx / 6) % 6;
-                let b = idx % 6;
-                let to_val = |v: u8| if v == 0 { 0 } else { 55 + 40 * v };
-                Self::rgb(to_val(r), to_val(g), to_val(b))
-            }
-            232..=255 => {
-                let gray = 8 + 10 * (idx - 232);
-                Self::rgb(gray, gray, gray)
-            }
-        }
-    }
-}
-
-/// Maximum number of bytes retained for a CSI parameter string.
-const MAX_CSI_PARAM_LEN: usize = 64;
 
 /// Parse a CSI repeat count, defaulting to 1 and clamping it to `limit`.
 fn parse_csi_count(params: &str, limit: usize) -> usize {
@@ -68,47 +16,22 @@ fn parse_csi_count(params: &str, limit: usize) -> usize {
         .min(limit.max(1))
 }
 
-const DEFAULT_FG: AnsiColor = AnsiColor::rgb(204, 204, 204);
-const DEFAULT_BG: AnsiColor = AnsiColor::rgb(30, 30, 46);
-
-const ANSI_COLORS: [AnsiColor; 8] = [
-    AnsiColor::rgb(0, 0, 0),
-    AnsiColor::rgb(205, 0, 0),
-    AnsiColor::rgb(0, 205, 0),
-    AnsiColor::rgb(205, 205, 0),
-    AnsiColor::rgb(0, 0, 238),
-    AnsiColor::rgb(205, 0, 205),
-    AnsiColor::rgb(0, 205, 205),
-    AnsiColor::rgb(229, 229, 229),
-];
-
-const ANSI_BRIGHT_COLORS: [AnsiColor; 8] = [
-    AnsiColor::rgb(127, 127, 127),
-    AnsiColor::rgb(255, 0, 0),
-    AnsiColor::rgb(0, 255, 0),
-    AnsiColor::rgb(255, 255, 0),
-    AnsiColor::rgb(92, 92, 255),
-    AnsiColor::rgb(255, 0, 255),
-    AnsiColor::rgb(0, 255, 255),
-    AnsiColor::rgb(255, 255, 255),
-];
-
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct CellStyle {
-    fg: AnsiColor,
-    bg: AnsiColor,
-    bold: bool,
-    dim: bool,
-    italic: bool,
-    underline: bool,
-    reverse: bool,
+pub struct CellStyle {
+    pub fg: ScreenColor,
+    pub bg: ScreenColor,
+    pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub reverse: bool,
 }
 
 impl Default for CellStyle {
     fn default() -> Self {
         Self {
-            fg: DEFAULT_FG,
-            bg: DEFAULT_BG,
+            fg: ScreenColor::Default,
+            bg: ScreenColor::Default,
             bold: false,
             dim: false,
             italic: false,
@@ -118,28 +41,10 @@ impl Default for CellStyle {
     }
 }
 
-impl CellStyle {
-    fn effective_fg(&self) -> AnsiColor {
-        if self.reverse {
-            self.bg
-        } else {
-            self.fg
-        }
-    }
-
-    fn effective_bg(&self) -> AnsiColor {
-        if self.reverse {
-            self.fg
-        } else {
-            self.bg
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
-struct Cell {
-    ch: char,
-    style: CellStyle,
+pub struct Cell {
+    pub ch: char,
+    pub style: CellStyle,
 }
 
 impl Default for Cell {
@@ -430,117 +335,36 @@ impl ScreenBuffer {
         self.cursor_row = row.saturating_sub(1).min(self.rows.saturating_sub(1));
         self.cursor_col = col.saturating_sub(1).min(self.cols.saturating_sub(1));
     }
-
-    fn render_to_layout_job(&self, font_id: egui::FontId) -> egui::text::LayoutJob {
-        let mut job = egui::text::LayoutJob {
-            wrap: egui::text::TextWrapping {
-                max_width: f32::INFINITY,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        for (row_idx, row) in self.grid.iter().enumerate() {
-            // Render full row width (including trailing spaces) so the galley
-            // fills the entire terminal area — critical for correct sizing.
-            let mut run_start = 0;
-            while run_start < self.cols {
-                let style = row[run_start].style;
-                let mut run_end = run_start + 1;
-                while run_end < self.cols && row[run_end].style == style {
-                    run_end += 1;
-                }
-
-                let text: String = row[run_start..run_end].iter().map(|c| c.ch).collect();
-                let fg = style.effective_fg();
-                let bg = style.effective_bg();
-
-                let mut text_format = egui::TextFormat {
-                    font_id: font_id.clone(),
-                    color: fg.to_color32(),
-                    ..Default::default()
-                };
-                if bg != DEFAULT_BG {
-                    text_format.background = bg.to_color32();
-                }
-                if style.bold {
-                    text_format.color = brighten(text_format.color);
-                }
-                if style.underline {
-                    text_format.underline = egui::Stroke::new(1.0_f32, text_format.color);
-                }
-                if style.italic {
-                    text_format.italics = true;
-                }
-
-                job.append(&text, 0.0, text_format);
-                run_start = run_end;
-            }
-
-            if row_idx < self.rows - 1 {
-                job.append(
-                    "\n",
-                    0.0,
-                    egui::TextFormat {
-                        font_id: font_id.clone(),
-                        color: DEFAULT_FG.to_color32(),
-                        ..Default::default()
-                    },
-                );
-            }
-        }
-
-        job
-    }
-
-    fn cursor_position(&self) -> (usize, usize) {
-        (self.cursor_row, self.cursor_col)
-    }
 }
 
-fn brighten(color: egui::Color32) -> egui::Color32 {
-    let [r, g, b, a] = color.to_array();
-    egui::Color32::from_rgba_premultiplied(
-        r.saturating_add(40),
-        g.saturating_add(40),
-        b.saturating_add(40),
-        a,
-    )
-}
-
-/// Fullscreen TUI overlay component
-pub struct TuiOverlay {
+pub struct TuiScreen {
     /// Whether the overlay is currently active
-    ghostty: Option<super::ghostty_overlay::GhosttyOverlay>,
+    ghostty: Option<super::ghostty::GhosttyOverlay>,
     ghostty_dirty: bool,
     active: bool,
     /// The command being run in the overlay
     command: Option<String>,
-    /// PTY handle ID for the running TUI app
-    pty_handle_id: Option<String>,
     /// Virtual screen buffer
     screen_buffer: ScreenBuffer,
     /// Whether the TUI app has exited
     has_exited: bool,
     /// Last measured available size in character cells (rows, cols)
-    last_char_size: Option<(usize, usize)>,
-    /// Timestamp of last Escape press for double-Escape detection
-    last_escape_time: Option<std::time::Instant>,
-    /// Pending resize (rows, cols) that the caller should apply to the PTY
-    pending_resize: Option<(u16, u16)>,
-    /// When the overlay was activated (for grace-period exit detection)
-    started_at: Option<std::time::Instant>,
+    last_size: Option<(u16, u16, u32, u32)>,
+    parser: vte::Parser,
+    cursor_visible: bool,
+    application_cursor: bool,
+    bracketed_paste: bool,
     /// Whether the TUI app has entered alternate screen buffer
     saw_alt_screen_enter: bool,
 }
 
-impl Default for TuiOverlay {
+impl Default for TuiScreen {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl TuiOverlay {
+impl TuiScreen {
     /// Create a new TUI overlay
     pub fn new() -> Self {
         Self {
@@ -548,13 +372,13 @@ impl TuiOverlay {
             ghostty_dirty: false,
             active: false,
             command: None,
-            pty_handle_id: None,
             screen_buffer: ScreenBuffer::new(50, 120),
             has_exited: false,
-            last_char_size: None,
-            last_escape_time: None,
-            pending_resize: None,
-            started_at: None,
+            last_size: None,
+            parser: vte::Parser::new(),
+            cursor_visible: true,
+            application_cursor: false,
+            bracketed_paste: false,
             saw_alt_screen_enter: false,
         }
     }
@@ -565,12 +389,16 @@ impl TuiOverlay {
     }
 
     /// Start the overlay with a command
-    pub fn start(&mut self, command: String, pty_handle_id: String) {
+    pub fn start(&mut self, command: String) {
         self.active = true;
         self.command = Some(command);
-        self.pty_handle_id = Some(pty_handle_id);
+        self.parser = vte::Parser::new();
+        self.cursor_visible = true;
+        self.application_cursor = false;
+        self.bracketed_paste = false;
+        self.last_size = None;
         self.ghostty = std::env::var_os("MOSAICTERM_GHOSTTY_VT").and_then(|library| {
-            match super::ghostty_overlay::GhosttyOverlay::load(
+            match super::ghostty::GhosttyOverlay::load(
                 std::path::Path::new(&library),
                 self.screen_buffer.rows as u16,
                 self.screen_buffer.cols as u16,
@@ -585,7 +413,6 @@ impl TuiOverlay {
         self.ghostty_dirty = self.ghostty.is_some();
         self.screen_buffer.clear();
         self.has_exited = false;
-        self.started_at = Some(std::time::Instant::now());
         self.saw_alt_screen_enter = false;
     }
 
@@ -595,18 +422,9 @@ impl TuiOverlay {
         self.ghostty_dirty = false;
         self.active = false;
         self.command = None;
-        self.pty_handle_id = None;
         self.screen_buffer.clear();
         self.has_exited = false;
-        self.started_at = None;
         self.saw_alt_screen_enter = false;
-    }
-
-    /// Whether the overlay is still in the startup grace period (ignore exit sequences)
-    pub fn in_grace_period(&self) -> bool {
-        self.started_at
-            .map(|t| t.elapsed() < std::time::Duration::from_millis(800))
-            .unwrap_or(false)
     }
 
     /// Record that we saw the alt screen enter sequence
@@ -617,11 +435,6 @@ impl TuiOverlay {
     /// Whether the TUI app has entered alternate screen at least once
     pub fn saw_alt_screen(&self) -> bool {
         self.saw_alt_screen_enter
-    }
-
-    /// Get the PTY handle ID
-    pub fn pty_handle(&self) -> Option<&str> {
-        self.pty_handle_id.as_deref()
     }
 
     /// Get the command being run
@@ -653,15 +466,45 @@ impl TuiOverlay {
         (self.screen_buffer.rows, self.screen_buffer.cols)
     }
 
-    /// Get the last measured character cell size (rows, cols), if available.
-    pub fn last_size(&self) -> Option<(usize, usize)> {
-        self.last_char_size
+    /// Resize the screen model and its optional emulator to match the visible grid.
+    pub fn resize(&mut self, rows: u16, cols: u16, cell_width: u32, cell_height: u32) {
+        let geometry = (
+            rows.max(1),
+            cols.max(1),
+            cell_width.max(1),
+            cell_height.max(1),
+        );
+        if self.last_size == Some(geometry) {
+            return;
+        }
+        self.last_size = Some(geometry);
+        let (rows, cols, cell_width, cell_height) = geometry;
+        self.screen_buffer.resize(rows.into(), cols.into());
+        if let Some(terminal) = &mut self.ghostty {
+            if let Err(error) = terminal.resize(rows, cols, cell_width, cell_height) {
+                tracing::warn!("Could not resize libghostty-vt: {error}");
+            }
+            self.ghostty_dirty = true;
+        }
     }
 
-    /// Take the pending resize request, if any.
-    /// Returns (rows, cols) as u16 suitable for PTY resize calls.
-    pub fn take_pending_resize(&mut self) -> Option<(u16, u16)> {
-        self.pending_resize.take()
+    pub fn rows(&self) -> impl Iterator<Item = &[Cell]> {
+        self.screen_buffer.grid.iter().map(Vec::as_slice)
+    }
+
+    pub fn cursor(&self) -> Option<(u16, u16)> {
+        self.cursor_visible.then_some((
+            self.screen_buffer.cursor_col as u16,
+            self.screen_buffer.cursor_row as u16,
+        ))
+    }
+
+    pub fn application_cursor(&self) -> bool {
+        self.application_cursor
+    }
+
+    pub fn bracketed_paste(&self) -> bool {
+        self.bracketed_paste
     }
 
     /// Add raw output data and process ANSI sequences
@@ -669,10 +512,12 @@ impl TuiOverlay {
         if let Some(terminal) = &mut self.ghostty {
             terminal.write(data);
             self.ghostty_dirty = true;
-            return;
         }
-        let text = String::from_utf8_lossy(data);
-        self.process_ansi_text(&text);
+        // Track input modes in both engines. The fallback screen also handles the byte stream
+        // when the Ghostty renderer is unavailable.
+        let mut parser = std::mem::take(&mut self.parser);
+        parser.advance(self, data);
+        self.parser = parser;
     }
 
     /// Bytes the active engine generated in response to terminal queries.
@@ -683,7 +528,7 @@ impl TuiOverlay {
             .unwrap_or_default()
     }
 
-    fn refresh_ghostty_screen(&mut self) {
+    pub fn refresh_ghostty_screen(&mut self) {
         if !std::mem::take(&mut self.ghostty_dirty) {
             return;
         }
@@ -691,113 +536,16 @@ impl TuiOverlay {
             match terminal.snapshot() {
                 Ok(snapshot) => {
                     self.screen_buffer.clear();
-                    self.process_ansi_text(&String::from_utf8_lossy(&snapshot));
+                    vte::Parser::new().advance(self, &snapshot);
                 }
                 Err(error) => tracing::warn!("Could not read libghostty-vt screen: {error}"),
             }
         }
     }
 
-    /// Process text with ANSI escape sequences and update screen buffer
+    #[cfg(test)]
     fn process_ansi_text(&mut self, text: &str) {
-        let mut chars = text.chars().peekable();
-
-        while let Some(ch) = chars.next() {
-            if ch == '\x1b' {
-                if chars.peek() == Some(&'[') {
-                    chars.next();
-                    let mut params = String::new();
-
-                    while let Some(&next_ch) = chars.peek() {
-                        if next_ch.is_ascii_digit()
-                            || next_ch == ';'
-                            || next_ch == '?'
-                            || next_ch == ' '
-                            || next_ch == '>'
-                            || next_ch == '!'
-                        {
-                            if params.len() < MAX_CSI_PARAM_LEN {
-                                params.push(next_ch);
-                            }
-                            chars.next();
-                        } else {
-                            break;
-                        }
-                    }
-
-                    if let Some(cmd) = chars.next() {
-                        self.handle_csi_command(&params, cmd);
-                    }
-                } else if chars.peek() == Some(&']') {
-                    chars.next();
-                    while let Some(&next_ch) = chars.peek() {
-                        chars.next();
-                        if next_ch == '\x07' || (next_ch == '\x1b' && chars.peek() == Some(&'\\')) {
-                            if next_ch == '\x1b' {
-                                chars.next();
-                            }
-                            break;
-                        }
-                    }
-                } else if chars.peek() == Some(&'P')
-                    || chars.peek() == Some(&'^')
-                    || chars.peek() == Some(&'_')
-                {
-                    chars.next();
-                    while let Some(&next_ch) = chars.peek() {
-                        chars.next();
-                        if next_ch == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                } else if chars.peek() == Some(&'(') || chars.peek() == Some(&')') {
-                    chars.next();
-                    chars.next();
-                } else if chars.peek() == Some(&'7') {
-                    chars.next();
-                    self.screen_buffer.saved_cursor =
-                        Some((self.screen_buffer.cursor_row, self.screen_buffer.cursor_col));
-                } else if chars.peek() == Some(&'8') {
-                    chars.next();
-                    if let Some((r, c)) = self.screen_buffer.saved_cursor {
-                        self.screen_buffer.cursor_row = r;
-                        self.screen_buffer.cursor_col = c;
-                    }
-                } else if chars.peek() == Some(&'M') {
-                    chars.next();
-                    if self.screen_buffer.cursor_row == self.screen_buffer.scroll_top {
-                        self.screen_buffer.scroll_down(1);
-                    } else {
-                        self.screen_buffer.cursor_row =
-                            self.screen_buffer.cursor_row.saturating_sub(1);
-                    }
-                } else if chars.peek() == Some(&'D') {
-                    chars.next();
-                    if self.screen_buffer.cursor_row >= self.screen_buffer.scroll_bottom {
-                        self.screen_buffer.scroll_up(1);
-                    } else {
-                        self.screen_buffer.cursor_row += 1;
-                    }
-                } else if chars.peek() == Some(&'E') {
-                    chars.next();
-                    if self.screen_buffer.cursor_row >= self.screen_buffer.scroll_bottom {
-                        self.screen_buffer.scroll_up(1);
-                    } else {
-                        self.screen_buffer.cursor_row += 1;
-                    }
-                    self.screen_buffer.cursor_col = 0;
-                } else if chars.peek() == Some(&'c') {
-                    chars.next();
-                    self.screen_buffer.clear();
-                    self.screen_buffer.current_style = CellStyle::default();
-                } else {
-                    chars.next();
-                }
-            } else {
-                self.screen_buffer.write_char(ch);
-            }
-        }
+        self.add_raw_output(text.as_bytes());
     }
 
     /// Handle CSI (Control Sequence Introducer) commands
@@ -1003,15 +751,16 @@ impl TuiOverlay {
                 24 => self.screen_buffer.current_style.underline = false,
                 27 => self.screen_buffer.current_style.reverse = false,
                 30..=37 => {
-                    self.screen_buffer.current_style.fg = ANSI_COLORS[(codes[i] - 30) as usize];
+                    self.screen_buffer.current_style.fg =
+                        ScreenColor::Indexed((codes[i] - 30) as u8);
                 }
                 38 => {
                     if i + 2 < codes.len() && codes[i + 1] == 5 {
                         self.screen_buffer.current_style.fg =
-                            AnsiColor::from_256(codes[i + 2] as u8);
+                            ScreenColor::Indexed(codes[i + 2] as u8);
                         i += 2;
                     } else if i + 4 < codes.len() && codes[i + 1] == 2 {
-                        self.screen_buffer.current_style.fg = AnsiColor::rgb(
+                        self.screen_buffer.current_style.fg = ScreenColor::Rgb(
                             codes[i + 2] as u8,
                             codes[i + 3] as u8,
                             codes[i + 4] as u8,
@@ -1019,17 +768,18 @@ impl TuiOverlay {
                         i += 4;
                     }
                 }
-                39 => self.screen_buffer.current_style.fg = DEFAULT_FG,
+                39 => self.screen_buffer.current_style.fg = ScreenColor::Default,
                 40..=47 => {
-                    self.screen_buffer.current_style.bg = ANSI_COLORS[(codes[i] - 40) as usize];
+                    self.screen_buffer.current_style.bg =
+                        ScreenColor::Indexed((codes[i] - 40) as u8);
                 }
                 48 => {
                     if i + 2 < codes.len() && codes[i + 1] == 5 {
                         self.screen_buffer.current_style.bg =
-                            AnsiColor::from_256(codes[i + 2] as u8);
+                            ScreenColor::Indexed(codes[i + 2] as u8);
                         i += 2;
                     } else if i + 4 < codes.len() && codes[i + 1] == 2 {
-                        self.screen_buffer.current_style.bg = AnsiColor::rgb(
+                        self.screen_buffer.current_style.bg = ScreenColor::Rgb(
                             codes[i + 2] as u8,
                             codes[i + 3] as u8,
                             codes[i + 4] as u8,
@@ -1037,284 +787,96 @@ impl TuiOverlay {
                         i += 4;
                     }
                 }
-                49 => self.screen_buffer.current_style.bg = DEFAULT_BG,
+                49 => self.screen_buffer.current_style.bg = ScreenColor::Default,
                 90..=97 => {
                     self.screen_buffer.current_style.fg =
-                        ANSI_BRIGHT_COLORS[(codes[i] - 90) as usize];
+                        ScreenColor::Indexed((codes[i] - 82) as u8);
                 }
                 100..=107 => {
                     self.screen_buffer.current_style.bg =
-                        ANSI_BRIGHT_COLORS[(codes[i] - 100) as usize];
+                        ScreenColor::Indexed((codes[i] - 92) as u8);
                 }
                 _ => {}
             }
             i += 1;
         }
     }
-
-    /// Render the overlay using the full window area with top and bottom bars
-    pub fn render(&mut self, ctx: &egui::Context, host_ui: &mut egui::Ui) -> bool {
-        if !self.active {
-            return false;
-        }
-
-        let mut should_close = false;
-
-        let header_color = egui::Color32::from_rgb(20, 20, 35);
-        let border_color = egui::Color32::from_rgb(60, 60, 90);
-
-        // Top bar with command name and Escape hint
-        egui::Panel::top("tui_header")
-            .frame(
-                egui::Frame::new()
-                    .fill(header_color)
-                    .stroke(egui::Stroke::new(1.0_f32, border_color))
-                    .inner_margin(egui::Margin::symmetric(12, 6)),
-            )
-            .show(host_ui, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some(cmd) = &self.command {
-                        ui.label(
-                            egui::RichText::new(format!(" {}", cmd))
-                                .font(egui::FontId::monospace(13.0))
-                                .color(egui::Color32::from_rgb(100, 200, 255))
-                                .strong(),
-                        );
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new("Esc to close")
-                                .font(egui::FontId::proportional(11.0))
-                                .color(egui::Color32::from_rgb(120, 120, 140)),
-                        );
-                    });
-                });
-            });
-
-        // Bottom bar with exit button and status
-        egui::Panel::bottom("tui_footer")
-            .frame(
-                egui::Frame::new()
-                    .fill(header_color)
-                    .stroke(egui::Stroke::new(1.0_f32, border_color))
-                    .inner_margin(egui::Margin::symmetric(12, 5)),
-            )
-            .show(host_ui, |ui| {
-                ui.horizontal(|ui| {
-                    if self.has_exited {
-                        ui.label(
-                            egui::RichText::new("Process exited")
-                                .font(egui::FontId::proportional(12.0))
-                                .color(egui::Color32::from_rgb(100, 255, 100)),
-                        );
-                    } else {
-                        ui.label(
-                            egui::RichText::new("Running")
-                                .font(egui::FontId::proportional(12.0))
-                                .color(egui::Color32::from_rgb(100, 200, 100)),
-                        );
-                        ui.label(
-                            egui::RichText::new("  (double-Esc to close)")
-                                .font(egui::FontId::proportional(11.0))
-                                .color(egui::Color32::from_rgb(140, 140, 160)),
-                        );
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let btn = ui.button(
-                            egui::RichText::new("  Exit  ").font(egui::FontId::proportional(12.0)),
-                        );
-                        if btn.clicked() || self.has_exited {
-                            should_close = true;
-                        }
-                    });
-                });
-            });
-
-        // Central terminal area fills the rest
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(DEFAULT_BG.to_color32())
-                    .inner_margin(egui::Margin::symmetric(4, 2)),
-            )
-            .show(host_ui, |ui| {
-                let mono_font = egui::FontId::new(13.0, egui::FontFamily::Monospace);
-                let char_width = ui.fonts_mut(|fonts| fonts.glyph_width(&mono_font, 'M'));
-                let line_height = ui.text_style_height(&egui::TextStyle::Monospace);
-
-                let available = ui.available_size();
-                let cols = ((available.x / char_width) as usize).max(40);
-                let rows = ((available.y / line_height) as usize).max(10);
-
-                let new_size = (rows, cols);
-                if self.last_char_size != Some(new_size) {
-                    self.last_char_size = Some(new_size);
-                    self.screen_buffer.resize(rows, cols);
-                    if let Some(terminal) = &mut self.ghostty {
-                        let pixels = ctx.pixels_per_point();
-                        if let Err(error) = terminal.resize(
-                            rows as u16,
-                            cols as u16,
-                            (char_width * pixels).round().max(1.0) as u32,
-                            (line_height * pixels).round().max(1.0) as u32,
-                        ) {
-                            tracing::warn!("Could not resize libghostty-vt: {error}");
-                        }
-                        self.ghostty_dirty = true;
-                    }
-                    self.pending_resize = Some((rows as u16, cols as u16));
-                }
-
-                self.refresh_ghostty_screen();
-                let job = self.screen_buffer.render_to_layout_job(mono_font.clone());
-                let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-                let (response, painter) = ui.allocate_painter(available, egui::Sense::hover());
-                painter.rect_filled(
-                    response.rect,
-                    egui::CornerRadius::ZERO,
-                    DEFAULT_BG.to_color32(),
-                );
-                painter.galley(response.rect.min, galley, DEFAULT_FG.to_color32());
-
-                // Draw cursor block at current position
-                let (cursor_row, cursor_col) = self.screen_buffer.cursor_position();
-                let cursor_x = response.rect.min.x + (cursor_col as f32) * char_width;
-                let cursor_y = response.rect.min.y + (cursor_row as f32) * line_height;
-                let cursor_rect = egui::Rect::from_min_size(
-                    egui::pos2(cursor_x, cursor_y),
-                    egui::vec2(char_width, line_height),
-                );
-                painter.rect_filled(
-                    cursor_rect,
-                    egui::CornerRadius::ZERO,
-                    egui::Color32::from_rgba_premultiplied(200, 200, 200, 180),
-                );
-            });
-
-        // Double-Escape to close overlay (single Escape is forwarded to the app)
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            let now = std::time::Instant::now();
-            if let Some(last) = self.last_escape_time {
-                if now.duration_since(last).as_millis() < 400 {
-                    should_close = true;
-                    self.last_escape_time = None;
-                } else {
-                    self.last_escape_time = Some(now);
-                }
-            } else {
-                self.last_escape_time = Some(now);
-            }
-        }
-
-        if should_close {
-            self.stop();
-            return true;
-        }
-
-        false
-    }
-
-    /// Handle keyboard input for the TUI app.
-    /// Double-Escape closes the overlay; single Escape is forwarded to the app.
-    pub fn handle_input(&self, ctx: &egui::Context) -> Option<Vec<u8>> {
-        if !self.active {
-            return None;
-        }
-
-        let mut input_data = Vec::new();
-
-        ctx.input(|i| {
-            for event in &i.events {
-                if let egui::Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } = event
-                {
-                    if *key == egui::Key::D && modifiers.ctrl {
-                        input_data.extend_from_slice(b"\x04");
-                    } else if *key == egui::Key::Escape {
-                        // Forward Escape to the PTY (double-Escape close is handled in render())
-                        input_data.extend_from_slice(b"\x1b");
-                    } else {
-                        let terminal_seq = key_to_terminal_sequence(*key, modifiers);
-                        if !terminal_seq.is_empty() {
-                            input_data.extend_from_slice(&terminal_seq);
-                        }
-                    }
-                }
-            }
-
-            // Handle text input (regular character typing)
-            for event in &i.events {
-                if let egui::Event::Text(s) = event {
-                    input_data.extend_from_slice(s.as_bytes());
-                }
-            }
-        });
-
-        if input_data.is_empty() {
-            None
-        } else {
-            Some(input_data)
-        }
-    }
 }
 
-/// Convert egui key to terminal escape sequence
-fn key_to_terminal_sequence(key: egui::Key, modifiers: &egui::Modifiers) -> Vec<u8> {
-    match key {
-        egui::Key::Enter => vec![b'\r'],
-        egui::Key::Backspace => vec![b'\x7f'],
-        egui::Key::Tab => vec![b'\t'],
-        egui::Key::Escape => vec![b'\x1b'],
-        egui::Key::ArrowUp => vec![b'\x1b', b'[', b'A'],
-        egui::Key::ArrowDown => vec![b'\x1b', b'[', b'B'],
-        egui::Key::ArrowRight => vec![b'\x1b', b'[', b'C'],
-        egui::Key::ArrowLeft => vec![b'\x1b', b'[', b'D'],
-        egui::Key::Home => vec![b'\x1b', b'[', b'H'],
-        egui::Key::End => vec![b'\x1b', b'[', b'F'],
-        egui::Key::PageUp => vec![b'\x1b', b'[', b'5', b'~'],
-        egui::Key::PageDown => vec![b'\x1b', b'[', b'6', b'~'],
-        egui::Key::Delete => vec![b'\x1b', b'[', b'3', b'~'],
-        egui::Key::Insert => vec![b'\x1b', b'[', b'2', b'~'],
-        // Function keys
-        egui::Key::F1 => vec![b'\x1b', b'O', b'P'],
-        egui::Key::F2 => vec![b'\x1b', b'O', b'Q'],
-        egui::Key::F3 => vec![b'\x1b', b'O', b'R'],
-        egui::Key::F4 => vec![b'\x1b', b'O', b'S'],
-        egui::Key::F5 => vec![b'\x1b', b'[', b'1', b'5', b'~'],
-        egui::Key::F6 => vec![b'\x1b', b'[', b'1', b'7', b'~'],
-        egui::Key::F7 => vec![b'\x1b', b'[', b'1', b'8', b'~'],
-        egui::Key::F8 => vec![b'\x1b', b'[', b'1', b'9', b'~'],
-        egui::Key::F9 => vec![b'\x1b', b'[', b'2', b'0', b'~'],
-        egui::Key::F10 => vec![b'\x1b', b'[', b'2', b'1', b'~'],
-        egui::Key::F11 => vec![b'\x1b', b'[', b'2', b'3', b'~'],
-        egui::Key::F12 => vec![b'\x1b', b'[', b'2', b'4', b'~'],
-        // Ctrl key combinations
-        egui::Key::A if modifiers.ctrl => vec![b'\x01'],
-        egui::Key::B if modifiers.ctrl => vec![b'\x02'],
-        egui::Key::C if modifiers.ctrl => vec![b'\x03'],
-        egui::Key::E if modifiers.ctrl => vec![b'\x05'],
-        egui::Key::F if modifiers.ctrl => vec![b'\x06'],
-        egui::Key::G if modifiers.ctrl => vec![b'\x07'],
-        egui::Key::H if modifiers.ctrl => vec![b'\x08'],
-        egui::Key::K if modifiers.ctrl => vec![b'\x0b'],
-        egui::Key::L if modifiers.ctrl => vec![b'\x0c'],
-        egui::Key::N if modifiers.ctrl => vec![b'\x0e'],
-        egui::Key::O if modifiers.ctrl => vec![b'\x0f'],
-        egui::Key::P if modifiers.ctrl => vec![b'\x10'],
-        egui::Key::R if modifiers.ctrl => vec![b'\x12'],
-        egui::Key::S if modifiers.ctrl => vec![b'\x13'],
-        egui::Key::T if modifiers.ctrl => vec![b'\x14'],
-        egui::Key::U if modifiers.ctrl => vec![b'\x15'],
-        egui::Key::V if modifiers.ctrl => vec![b'\x16'],
-        egui::Key::W if modifiers.ctrl => vec![b'\x17'],
-        egui::Key::X if modifiers.ctrl => vec![b'\x18'],
-        egui::Key::Y if modifiers.ctrl => vec![b'\x19'],
-        egui::Key::Z if modifiers.ctrl => vec![b'\x1a'],
-        _ => Vec::new(),
+impl vte::Perform for TuiScreen {
+    fn print(&mut self, ch: char) {
+        self.screen_buffer.write_char(ch);
+    }
+
+    fn execute(&mut self, byte: u8) {
+        if matches!(byte, b'\r' | b'\n' | b'\t' | 0x08) {
+            self.screen_buffer.write_char(char::from(byte));
+        }
+    }
+
+    fn csi_dispatch(
+        &mut self,
+        params: &vte::Params,
+        intermediates: &[u8],
+        ignore: bool,
+        action: char,
+    ) {
+        if ignore {
+            return;
+        }
+        if intermediates == b"?" && matches!(action, 'h' | 'l') {
+            for param in params.iter().filter_map(|group| group.first()) {
+                let enabled = action == 'h';
+                match param {
+                    1 => self.application_cursor = enabled,
+                    25 => self.cursor_visible = enabled,
+                    2004 => self.bracketed_paste = enabled,
+                    _ => {}
+                }
+            }
+        }
+        if intermediates.is_empty() || intermediates == b"?" {
+            let raw = params
+                .iter()
+                .map(|group| group.first().copied().unwrap_or(0).to_string())
+                .collect::<Vec<_>>()
+                .join(";");
+            self.handle_csi_command(&raw, action);
+        }
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
+        if ignore || !intermediates.is_empty() {
+            return;
+        }
+        let screen = &mut self.screen_buffer;
+        match byte {
+            b'7' => screen.saved_cursor = Some((screen.cursor_row, screen.cursor_col)),
+            b'8' => {
+                if let Some((row, col)) = screen.saved_cursor {
+                    screen.move_cursor(row, col);
+                }
+            }
+            b'M' if screen.cursor_row == screen.scroll_top => screen.scroll_down(1),
+            b'M' => screen.cursor_row = screen.cursor_row.saturating_sub(1),
+            b'D' | b'E' => {
+                if screen.cursor_row >= screen.scroll_bottom {
+                    screen.scroll_up(1);
+                } else {
+                    screen.cursor_row += 1;
+                }
+                if byte == b'E' {
+                    screen.cursor_col = 0;
+                }
+            }
+            b'c' => {
+                screen.clear();
+                self.application_cursor = false;
+                self.cursor_visible = true;
+                self.bracketed_paste = false;
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1464,15 +1026,21 @@ mod tests {
 
     #[test]
     fn test_sgr_colors() {
-        let mut overlay = TuiOverlay::new();
+        let mut overlay = TuiScreen::new();
         overlay.process_ansi_text("\x1b[31mRed\x1b[0mNormal");
-        assert_eq!(overlay.screen_buffer.grid[0][0].style.fg, ANSI_COLORS[1]);
-        assert_eq!(overlay.screen_buffer.grid[0][3].style.fg, DEFAULT_FG);
+        assert_eq!(
+            overlay.screen_buffer.grid[0][0].style.fg,
+            ScreenColor::Indexed(1)
+        );
+        assert_eq!(
+            overlay.screen_buffer.grid[0][3].style.fg,
+            ScreenColor::Default
+        );
     }
 
     #[test]
     fn test_sgr_bold_reverse() {
-        let mut overlay = TuiOverlay::new();
+        let mut overlay = TuiScreen::new();
         overlay.process_ansi_text("\x1b[1;7mBR\x1b[0m");
         assert!(overlay.screen_buffer.grid[0][0].style.bold);
         assert!(overlay.screen_buffer.grid[0][0].style.reverse);
@@ -1480,7 +1048,7 @@ mod tests {
 
     #[test]
     fn test_cursor_movement_csi() {
-        let mut overlay = TuiOverlay::new();
+        let mut overlay = TuiScreen::new();
         overlay.process_ansi_text("\x1b[5;10Hx");
         assert_eq!(overlay.screen_buffer.grid[4][9].ch, 'x');
 
@@ -1490,7 +1058,7 @@ mod tests {
 
     #[test]
     fn test_erase_in_display_modes() {
-        let mut overlay = TuiOverlay::new();
+        let mut overlay = TuiScreen::new();
         overlay.process_ansi_text("ABCDE\x1b[1;3H\x1b[0J");
         assert_eq!(overlay.screen_buffer.grid[0][0].ch, 'A');
         assert_eq!(overlay.screen_buffer.grid[0][1].ch, 'B');
@@ -1499,7 +1067,7 @@ mod tests {
 
     #[test]
     fn test_erase_in_line_modes() {
-        let mut overlay = TuiOverlay::new();
+        let mut overlay = TuiScreen::new();
         overlay.process_ansi_text("ABCDE\x1b[1;3H\x1b[1K");
         assert_eq!(overlay.screen_buffer.grid[0][0].ch, ' ');
         assert_eq!(overlay.screen_buffer.grid[0][1].ch, ' ');
@@ -1509,7 +1077,7 @@ mod tests {
 
     #[test]
     fn test_insert_delete_lines() {
-        let mut overlay = TuiOverlay::new();
+        let mut overlay = TuiScreen::new();
         overlay.process_ansi_text("AAA\nBBB\nCCC");
         overlay.screen_buffer.cursor_row = 1;
         overlay.screen_buffer.insert_lines(1);
@@ -1519,38 +1087,35 @@ mod tests {
 
     #[test]
     fn test_tui_overlay_new() {
-        let overlay = TuiOverlay::new();
+        let overlay = TuiScreen::new();
         assert!(!overlay.is_active());
         assert!(overlay.command().is_none());
-        assert!(overlay.pty_handle().is_none());
         assert!(!overlay.has_exited());
     }
 
     #[test]
     fn test_tui_overlay_start() {
-        let mut overlay = TuiOverlay::new();
-        overlay.start("vim".to_string(), "pty-123".to_string());
+        let mut overlay = TuiScreen::new();
+        overlay.start("vim".to_string());
         assert!(overlay.is_active());
         assert_eq!(overlay.command(), Some("vim"));
-        assert_eq!(overlay.pty_handle(), Some("pty-123"));
         assert!(!overlay.has_exited());
     }
 
     #[test]
     fn test_tui_overlay_stop() {
-        let mut overlay = TuiOverlay::new();
-        overlay.start("vim".to_string(), "pty-123".to_string());
+        let mut overlay = TuiScreen::new();
+        overlay.start("vim".to_string());
         overlay.stop();
         assert!(!overlay.is_active());
         assert!(overlay.command().is_none());
-        assert!(overlay.pty_handle().is_none());
         assert!(!overlay.has_exited());
     }
 
     #[test]
     fn test_tui_overlay_mark_exited() {
-        let mut overlay = TuiOverlay::new();
-        overlay.start("vim".to_string(), "pty-123".to_string());
+        let mut overlay = TuiScreen::new();
+        overlay.start("vim".to_string());
         overlay.mark_exited();
         assert!(overlay.has_exited());
         assert!(overlay.is_active());
@@ -1558,20 +1123,20 @@ mod tests {
 
     #[test]
     fn test_tui_overlay_add_raw_output() {
-        let mut overlay = TuiOverlay::new();
+        let mut overlay = TuiScreen::new();
         overlay.add_raw_output(b"Hello\nWorld");
     }
 
     #[test]
     fn test_tui_overlay_screen_text_snapshot() {
-        let mut overlay = TuiOverlay::new();
+        let mut overlay = TuiScreen::new();
         overlay.add_raw_output(b"line one\nline two");
         assert_eq!(overlay.screen_text(), "line one\nline two");
     }
 
     #[test]
     fn test_tui_overlay_process_ansi_clear() {
-        let mut overlay = TuiOverlay::new();
+        let mut overlay = TuiScreen::new();
         overlay.process_ansi_text("Hello\x1b[2JWorld");
         let rendered = render_text(&overlay.screen_buffer);
         assert!(rendered.contains("World"));
@@ -1580,7 +1145,7 @@ mod tests {
 
     #[test]
     fn test_tui_overlay_ansi_cursor_position() {
-        let mut overlay = TuiOverlay::new();
+        let mut overlay = TuiScreen::new();
         overlay.process_ansi_text("\x1b[5;10HTest");
         let rendered = render_text(&overlay.screen_buffer);
         assert!(rendered.contains("Test"));
@@ -1588,55 +1153,31 @@ mod tests {
 
     #[test]
     fn test_tui_overlay_256_color() {
-        let mut overlay = TuiOverlay::new();
+        let mut overlay = TuiScreen::new();
         overlay.process_ansi_text("\x1b[38;5;196mRed256\x1b[0m");
-        let expected = AnsiColor::from_256(196);
+        let expected = ScreenColor::Indexed(196);
         assert_eq!(overlay.screen_buffer.grid[0][0].style.fg, expected);
     }
 
     #[test]
     fn test_tui_overlay_truecolor() {
-        let mut overlay = TuiOverlay::new();
+        let mut overlay = TuiScreen::new();
         overlay.process_ansi_text("\x1b[38;2;100;150;200mTC\x1b[0m");
         assert_eq!(
             overlay.screen_buffer.grid[0][0].style.fg,
-            AnsiColor::rgb(100, 150, 200)
-        );
-    }
-
-    #[test]
-    fn test_key_to_terminal_sequence() {
-        assert_eq!(
-            key_to_terminal_sequence(egui::Key::Enter, &egui::Modifiers::default()),
-            vec![b'\r']
-        );
-        assert_eq!(
-            key_to_terminal_sequence(egui::Key::Backspace, &egui::Modifiers::default()),
-            vec![b'\x7f']
-        );
-        assert_eq!(
-            key_to_terminal_sequence(egui::Key::Tab, &egui::Modifiers::default()),
-            vec![b'\t']
-        );
-        assert_eq!(
-            key_to_terminal_sequence(egui::Key::Escape, &egui::Modifiers::default()),
-            vec![b'\x1b']
-        );
-        assert_eq!(
-            key_to_terminal_sequence(egui::Key::ArrowUp, &egui::Modifiers::default()),
-            vec![b'\x1b', b'[', b'A']
+            ScreenColor::Rgb(100, 150, 200)
         );
     }
 
     #[test]
     fn test_tui_overlay_default() {
-        let overlay = TuiOverlay::default();
+        let overlay = TuiScreen::default();
         assert!(!overlay.is_active());
     }
 
     #[test]
     fn test_large_csi_cursor_counts_saturate() {
-        let mut overlay = TuiOverlay::new();
+        let mut overlay = TuiScreen::new();
         let huge = usize::MAX;
 
         overlay.process_ansi_text(&format!("\x1b[{huge}B"));
@@ -1661,7 +1202,7 @@ mod tests {
 
     #[test]
     fn test_large_csi_erase_chars_count_saturates() {
-        let mut overlay = TuiOverlay::new();
+        let mut overlay = TuiScreen::new();
         overlay.process_ansi_text("ABCDEF\x1b[1;4H");
         overlay.process_ansi_text(&format!("\x1b[{}X", usize::MAX));
         assert_eq!(overlay.screen_buffer.grid[0][2].ch, 'C');
@@ -1671,7 +1212,7 @@ mod tests {
 
     #[test]
     fn test_large_csi_repeat_counts_are_clamped() {
-        let mut overlay = TuiOverlay::new();
+        let mut overlay = TuiScreen::new();
         let huge = usize::MAX;
 
         // These must complete immediately instead of looping `huge` times.
@@ -1684,7 +1225,7 @@ mod tests {
 
     #[test]
     fn test_csi_parameter_length_is_bounded() {
-        let mut overlay = TuiOverlay::new();
+        let mut overlay = TuiScreen::new();
         let long_params = "9".repeat(10_000);
         overlay.process_ansi_text(&format!("\x1b[{long_params}A"));
         overlay.process_ansi_text("ok");
@@ -1694,7 +1235,7 @@ mod tests {
 
     #[test]
     fn test_buffer_size() {
-        let overlay = TuiOverlay::new();
+        let overlay = TuiScreen::new();
         let (rows, cols) = overlay.buffer_size();
         assert_eq!(rows, 50);
         assert_eq!(cols, 120);

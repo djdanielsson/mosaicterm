@@ -141,6 +141,12 @@ impl ConfigWatcher {
 
     /// Check if a file system event is for our config file
     fn is_config_file_event(&self, event: &Event) -> bool {
+        if !matches!(
+            event.kind,
+            notify::EventKind::Create(_) | notify::EventKind::Modify(_) | notify::EventKind::Any
+        ) {
+            return false;
+        }
         event.paths.iter().any(|p| {
             p.canonicalize()
                 .ok()
@@ -153,46 +159,7 @@ impl ConfigWatcher {
     fn reload_config(&mut self) -> Result<Config> {
         std::thread::sleep(Duration::from_millis(100));
 
-        let content = std::fs::read_to_string(&self.config_path).map_err(crate::Error::Io)?;
-
-        // Detect format from file extension
-        let new_config: Config = match self.config_path.extension().and_then(|e| e.to_str()) {
-            Some("json") => {
-                serde_json::from_str(&content).map_err(|e| crate::Error::ConfigParseFailed {
-                    format: "JSON".to_string(),
-                    reason: e.to_string(),
-                })?
-            }
-            _ => toml::from_str(&content).map_err(|e| crate::Error::ConfigParseFailed {
-                format: "TOML".to_string(),
-                reason: e.to_string(),
-            })?,
-        };
-
-        // Validate before accepting
-        if new_config.ui.font_size == 0 || new_config.ui.font_size > 72 {
-            return Err(crate::Error::ConfigValidationFailed {
-                field: "ui.font_size".to_string(),
-                reason: "Font size must be between 1 and 72".to_string(),
-            });
-        }
-        if !new_config.terminal.shell_path.as_os_str().is_empty()
-            && !new_config.terminal.shell_path.exists()
-        {
-            return Err(crate::Error::ConfigValidationFailed {
-                field: "terminal.shell_path".to_string(),
-                reason: format!(
-                    "Shell path does not exist: {}",
-                    new_config.terminal.shell_path.display()
-                ),
-            });
-        }
-        if new_config.pty.buffer_size == 0 {
-            return Err(crate::Error::ConfigValidationFailed {
-                field: "pty.buffer_size".to_string(),
-                reason: "PTY buffer size must be greater than 0".to_string(),
-            });
-        }
+        let new_config = super::loader::ConfigLoader::read_path(&self.config_path)?;
 
         if let Ok(mut current) = self.current_config.lock() {
             *current = new_config.clone();
@@ -262,6 +229,43 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn atomic_config_save_reloads_palette_and_leaves_bad_edits_unapplied() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let replacement = dir.path().join("replacement.toml");
+        std::fs::write(&path, "[ui]\nfont_size = 12\n").unwrap();
+        let initial = super::super::loader::ConfigLoader::read_path(&path).unwrap();
+        let mut watcher = ConfigWatcher::new(path, initial).unwrap();
+
+        std::fs::write(
+            &replacement,
+            "[ui]\ntheme_name = \"default-light\"\nansi_preset = \"nord\"\nfont_size = 19\n[ui.theme.ansi]\nred = \"#ff0000\"\n",
+        ).unwrap();
+        std::fs::rename(&replacement, &watcher.config_path).unwrap();
+        let start = std::time::Instant::now();
+        let config = loop {
+            if let Some(config) = watcher.check_and_reload().unwrap() {
+                break config;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "config update timed out"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(config.ui.font_size, 19);
+        assert_ne!(
+            config.ui.theme.background,
+            Config::default().ui.theme.background
+        );
+        assert_eq!(config.ui.theme.ansi.red.to_rgba8(), (255, 0, 0, 255));
+        std::fs::write(&watcher.config_path, "[ui]\nfont_size = 0\n").unwrap();
+        assert!(watcher.reload_config().is_err());
+        assert_eq!(watcher.get_config().ui.font_size, 19);
+    }
 
     #[test]
     fn test_config_watcher_creation() {

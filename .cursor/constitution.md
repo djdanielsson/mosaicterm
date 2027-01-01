@@ -41,7 +41,7 @@ Use the latest stable versions of all dependencies and tools when possible:
 ## Technology Constraints
 
 ### Core Dependencies
-- **GUI Framework**: egui with eframe for native window management
+- **GUI Framework**: Rune for native window management and GPU rendering
 - **PTY Handling**: portable-pty for cross-platform pseudoterminal support
 - **ANSI Processing**: vte crate for escape code parsing and rendering
 - **Configuration**: serde + toml for settings management

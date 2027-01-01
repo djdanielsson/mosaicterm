@@ -105,6 +105,12 @@ The initial release establishing the core terminal emulator.
 - Improved prompt/ghost completion alignment, selection highlighting, and Escape-sequence handling
 - Fixes for tmux metadata parsing, Ctrl+D EOF handling, and nested prompt context
 
+### Unreleased — Rune UI
+
+- Rune renders the command blocks, pinned prompt, split panes and fullscreen terminal grid.
+- Live config reload applies theme, font and prompt changes in the open window.
+- Headless captures and input scripts exercise the desktop view without a display server.
+
 ---
 
 ## Planned
@@ -113,8 +119,7 @@ The initial release establishing the core terminal emulator.
 
 | Feature | Description | Complexity |
 |---------|-------------|------------|
-| **Config hot-reload (complete)** | `ConfigWatcher` is implemented but not started from the app. Wire it up so config changes apply without restart. | Low |
-| **Block collapse** | Allow collapsing command block output. The `expanded` flag exists on rendered blocks but no toggle is exposed. | Low |
+| **Block collapse** | Allow collapsing command block output. | Low |
 | **Draggable pane dividers** | Allow mouse-dragging to resize split panes. Currently fixed-width dividers. | Medium |
 
 ### Medium-term

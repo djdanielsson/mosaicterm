@@ -1,5 +1,4 @@
 use super::PaneSession;
-use eframe::egui;
 use mosaicterm::models::ShellType;
 use mosaicterm::session::persistent::PersistentSession;
 use mosaicterm::state_manager::StateManager;
@@ -313,42 +312,8 @@ impl PaneTree {
         Self::visit_leaves_mut(&mut self.root, &mut f);
     }
 
-    /// Resolve each pane's rectangle using its parent split and share of the available space.
-    pub fn layout(&self, rect: egui::Rect) -> Vec<(String, egui::Rect)> {
-        let mut panes = Vec::new();
-        Self::layout_node(&self.root, rect, &mut panes);
-        panes
-    }
-
-    fn layout_node(node: &PaneNode, rect: egui::Rect, panes: &mut Vec<(String, egui::Rect)>) {
-        match node {
-            PaneNode::Leaf(pane) => panes.push((pane.id.clone(), rect)),
-            PaneNode::Branch { axis, children } => {
-                let total_flex: f32 = children.iter().map(|(flex, _)| *flex).sum();
-                let length = match axis {
-                    SplitAxis::Horizontal => rect.width(),
-                    SplitAxis::Vertical => rect.height(),
-                };
-                let available = (length - 2.0 * children.len().saturating_sub(1) as f32).max(0.0);
-                let mut offset = 0.0;
-                for (flex, child) in children {
-                    let size = available * flex / total_flex;
-                    let mut child_rect = rect;
-                    match axis {
-                        SplitAxis::Horizontal => {
-                            child_rect.min.x += offset;
-                            child_rect.max.x = child_rect.min.x + size;
-                        }
-                        SplitAxis::Vertical => {
-                            child_rect.min.y += offset;
-                            child_rect.max.y = child_rect.min.y + size;
-                        }
-                    }
-                    Self::layout_node(child, child_rect, panes);
-                    offset += size + 2.0;
-                }
-            }
-        }
+    pub(super) fn root(&self) -> &PaneNode {
+        &self.root
     }
 
     fn find_in_node<'a>(node: &'a PaneNode, id: &str) -> Option<&'a Pane> {

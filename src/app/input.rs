@@ -25,130 +25,12 @@
 //! to avoid interfering with text editing. Others (like Ctrl+C for interrupt)
 //! work regardless of focus state because they are critical operations.
 
-use eframe::egui;
 use futures::executor;
 use tracing::{info, warn};
 
 use super::{AsyncRequest, MosaicTermApp};
 
 impl MosaicTermApp {
-    /// Handle keyboard shortcuts and navigation
-    pub(super) fn handle_keyboard_shortcuts(
-        &mut self,
-        ctx: &egui::Context,
-        _frame: &mut eframe::Frame,
-    ) {
-        if self.pane.pending_block.is_some() && ctx.input_mut(consume_interrupt) {
-            self.handle_interrupt_command();
-        }
-
-        // Ctrl+L works ALWAYS, even when input is focused - clears screen
-        if ctx.input(|i| i.key_pressed(egui::Key::L) && i.modifiers.ctrl) {
-            self.handle_clear_screen();
-            ctx.input_mut(|i| i.events.clear());
-        }
-
-        // Ctrl+D sends EOF to the running shell/session even while the input is focused.
-        if ctx.input(|i| {
-            i.key_pressed(egui::Key::D)
-                && i.modifiers.ctrl
-                && !i.modifiers.shift
-                && !i.modifiers.alt
-        }) && self.pane.input_prompt.current_input().is_empty()
-        {
-            self.handle_exit();
-            ctx.input_mut(|i| i.events.clear());
-        }
-
-        // Ctrl+R works ALWAYS, even when input is focused - opens history search
-        if ctx.input(|i| i.key_pressed(egui::Key::R) && i.modifiers.ctrl) {
-            self.history_search_active = !self.history_search_active;
-            if self.history_search_active {
-                self.history_search_query.clear();
-                self.history_search_needs_focus = true; // Request focus on next frame
-                self.state_manager.set_history_search_selected(0);
-                // Request repaint to ensure popup shows immediately
-                ctx.request_repaint();
-            } else {
-                self.pane_focus_requested = true;
-            }
-            // Only clear events if we're closing the popup, not opening it
-            if !self.history_search_active {
-                ctx.input_mut(|i| i.events.clear());
-            }
-        }
-
-        // Only handle other shortcuts when no text input is focused
-        if ctx.memory(|mem| mem.focused().is_none()) {
-            // Application shortcuts
-            if ctx.input(|i| i.key_pressed(egui::Key::Q) && i.modifiers.ctrl) {
-                self.handle_exit();
-            }
-        }
-
-        // Navigation shortcuts (work even when input is focused)
-        if ctx.input(|i| i.key_pressed(egui::Key::PageUp)) {
-            // Page Up to scroll up
-            self.handle_scroll_up();
-        }
-
-        if ctx.input(|i| i.key_pressed(egui::Key::PageDown)) {
-            // Page Down to scroll down
-            self.handle_scroll_down();
-        }
-
-        if ctx.input(|i| i.key_pressed(egui::Key::Home) && i.modifiers.ctrl) {
-            // Ctrl+Home to scroll to top
-            self.handle_scroll_to_top();
-        }
-
-        if ctx.input(|i| i.key_pressed(egui::Key::End) && i.modifiers.ctrl) {
-            // Ctrl+End to scroll to bottom
-            self.handle_scroll_to_bottom();
-        }
-
-        if ctx.input(|i| i.key_pressed(egui::Key::Tab) && i.modifiers.ctrl && i.modifiers.shift) {
-            self.handle_focus_previous();
-        } else if ctx.input(|i| i.key_pressed(egui::Key::Tab) && i.modifiers.ctrl) {
-            self.handle_focus_next();
-        }
-
-        // Pane management shortcuts
-        if ctx.input(|i| {
-            i.key_pressed(egui::Key::D) && i.modifiers.ctrl && i.modifiers.shift && !i.modifiers.alt
-        }) {
-            self.handle_split_right();
-        }
-
-        if ctx.input(|i| i.key_pressed(egui::Key::E) && i.modifiers.ctrl && i.modifiers.shift) {
-            self.handle_split_down();
-        }
-
-        if ctx.input(|i| i.key_pressed(egui::Key::W) && i.modifiers.ctrl && i.modifiers.shift) {
-            self.handle_close_pane();
-        }
-
-        if ctx.input(|i| {
-            i.key_pressed(egui::Key::ArrowRight) && i.modifiers.ctrl && i.modifiers.shift
-        }) {
-            self.handle_navigate_pane(super::pane_tree::Direction::Right);
-        }
-        if ctx
-            .input(|i| i.key_pressed(egui::Key::ArrowLeft) && i.modifiers.ctrl && i.modifiers.shift)
-        {
-            self.handle_navigate_pane(super::pane_tree::Direction::Left);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp) && i.modifiers.ctrl && i.modifiers.shift)
-        {
-            self.handle_navigate_pane(super::pane_tree::Direction::Up);
-        }
-        if ctx
-            .input(|i| i.key_pressed(egui::Key::ArrowDown) && i.modifiers.ctrl && i.modifiers.shift)
-        {
-            self.handle_navigate_pane(super::pane_tree::Direction::Down);
-        }
-    }
-
     pub(super) fn handle_interrupt_command(&mut self) {
         let Some(block_id) = self.pane.pending_block.clone() else {
             return;
@@ -209,35 +91,6 @@ impl MosaicTermApp {
         }
     }
 
-    /// Handle scroll up (Page Up)
-    pub(super) fn handle_scroll_up(&mut self) {
-        // Scroll history up by one page
-        self.scrollable_history.scroll_by(-20.0); // Scroll up by 20 units
-        info!("Scroll up requested (Page Up)");
-    }
-
-    /// Handle scroll down (Page Down)
-    pub(super) fn handle_scroll_down(&mut self) {
-        // Scroll history down by one page
-        self.scrollable_history.scroll_by(20.0); // Scroll down by 20 units
-        info!("Scroll down requested (Page Down)");
-    }
-
-    /// Handle scroll to top (Ctrl+Home)
-    pub(super) fn handle_scroll_to_top(&mut self) {
-        // Scroll to top of history
-        self.scrollable_history.scroll_to_top();
-        info!("Scroll to top requested (Ctrl+Home)");
-    }
-
-    /// Handle scroll to bottom (Ctrl+End)
-    pub(super) fn handle_scroll_to_bottom(&mut self) {
-        // Scroll to bottom of history
-        self.scrollable_history.scroll_to_bottom();
-        info!("Scroll to bottom requested (Ctrl+End)");
-    }
-
-    /// Handle focus next (Ctrl+Tab)
     pub(super) fn handle_focus_next(&mut self) {
         // Cycle focus to next UI element
         // This would cycle between input field, command history, etc.
@@ -343,36 +196,4 @@ impl MosaicTermApp {
             self.switch_pane_session(&previous);
         }
     }
-}
-
-fn consume_interrupt(input: &mut egui::InputState) -> bool {
-    let ctrl_only = |modifiers: &egui::Modifiers| {
-        modifiers.ctrl && !modifiers.shift && !modifiers.alt && !modifiers.mac_cmd
-    };
-
-    // On Linux, egui-winit translates Ctrl+C into Copy and emits only the key release.
-    // The release also identifies the chord if the modifier was released in this frame.
-    let copy_is_interrupt = cfg!(target_os = "linux")
-        && (ctrl_only(&input.modifiers)
-            || input.events.iter().any(|event| {
-                matches!(event, egui::Event::Key {
-                    key: egui::Key::C, pressed: false, modifiers, ..
-                } if ctrl_only(modifiers))
-            }));
-    let mut interrupted = false;
-    input.events.retain(|event| {
-        let is_interrupt = match event {
-            egui::Event::Copy => copy_is_interrupt,
-            egui::Event::Key {
-                key: egui::Key::C,
-                pressed: true,
-                modifiers,
-                ..
-            } => ctrl_only(modifiers),
-            _ => false,
-        };
-        interrupted |= is_interrupt;
-        !is_interrupt
-    });
-    interrupted
 }

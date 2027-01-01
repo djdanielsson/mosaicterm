@@ -1,7 +1,7 @@
 use std::env;
 use std::path::Path;
 
-use eframe::egui;
+use crate::models::config::Color;
 
 use crate::models::config::{PromptSegmentConfig, PromptStyle};
 
@@ -9,8 +9,8 @@ use crate::models::config::{PromptSegmentConfig, PromptStyle};
 #[derive(Debug, Clone)]
 pub struct PromptSegment {
     pub text: String,
-    pub fg: egui::Color32,
-    pub bg: Option<egui::Color32>,
+    pub fg: Color,
+    pub bg: Option<Color>,
     pub bold: bool,
     pub separator: Option<char>,
 }
@@ -154,7 +154,7 @@ impl PromptFormatter {
         for ctx in env_contexts {
             segments.push(PromptSegment {
                 text: format!("({}:{}) ", ctx.name, ctx.value),
-                fg: egui::Color32::from_rgb(255, 200, 100),
+                fg: Color::from_rgb8(255, 200, 100),
                 bg: None,
                 bold: false,
                 separator: None,
@@ -166,7 +166,7 @@ impl PromptFormatter {
         let pwd = format_pwd(working_dir);
         segments.push(PromptSegment {
             text: format!("{}@{}:{}$ ", user, hostname, pwd),
-            fg: egui::Color32::from_rgb(100, 200, 100),
+            fg: Color::from_rgb8(100, 200, 100),
             bg: None,
             bold: true,
             separator: None,
@@ -175,7 +175,7 @@ impl PromptFormatter {
         if let Some(git) = git_status {
             segments.push(PromptSegment {
                 text: format!("[{}] ", git.format_compact()),
-                fg: egui::Color32::from_rgb(200, 200, 255),
+                fg: Color::from_rgb8(200, 200, 255),
                 bg: None,
                 bold: false,
                 separator: None,
@@ -196,7 +196,7 @@ impl PromptFormatter {
         for ctx in env_contexts {
             segments.push(PromptSegment {
                 text: format!("({}) ", ctx.value),
-                fg: egui::Color32::from_rgb(255, 200, 100),
+                fg: Color::from_rgb8(255, 200, 100),
                 bg: None,
                 bold: false,
                 separator: None,
@@ -206,7 +206,7 @@ impl PromptFormatter {
         let pwd = format_pwd(working_dir);
         segments.push(PromptSegment {
             text: format!("{} ", pwd),
-            fg: egui::Color32::from_rgb(100, 180, 255),
+            fg: Color::from_rgb8(100, 180, 255),
             bg: None,
             bold: true,
             separator: None,
@@ -215,7 +215,7 @@ impl PromptFormatter {
         if let Some(git) = git_status {
             segments.push(PromptSegment {
                 text: format!("{} ", git.format_compact()),
-                fg: egui::Color32::from_rgb(150, 220, 150),
+                fg: Color::from_rgb8(150, 220, 150),
                 bg: None,
                 bold: false,
                 separator: None,
@@ -224,7 +224,7 @@ impl PromptFormatter {
 
         segments.push(PromptSegment {
             text: "> ".to_string(),
-            fg: egui::Color32::from_rgb(180, 180, 200),
+            fg: Color::from_rgb8(180, 180, 200),
             bg: None,
             bold: false,
             separator: None,
@@ -245,8 +245,8 @@ impl PromptFormatter {
         for ctx in env_contexts {
             segments.push(PromptSegment {
                 text: format!(" {} ", ctx.value),
-                fg: egui::Color32::from_rgb(255, 255, 255),
-                bg: Some(egui::Color32::from_rgb(60, 60, 100)),
+                fg: Color::from_rgb8(255, 255, 255),
+                bg: Some(Color::from_rgb8(60, 60, 100)),
                 bold: false,
                 separator: Some(arrow),
             });
@@ -255,21 +255,21 @@ impl PromptFormatter {
         let pwd = format_pwd(working_dir);
         segments.push(PromptSegment {
             text: format!(" {} ", pwd),
-            fg: egui::Color32::from_rgb(255, 255, 255),
-            bg: Some(egui::Color32::from_rgb(36, 114, 200)),
+            fg: Color::from_rgb8(255, 255, 255),
+            bg: Some(Color::from_rgb8(36, 114, 200)),
             bold: true,
             separator: Some(arrow),
         });
 
         if let Some(git) = git_status {
             let bg = if git.modified > 0 || git.untracked > 0 {
-                egui::Color32::from_rgb(180, 120, 30)
+                Color::from_rgb8(180, 120, 30)
             } else {
-                egui::Color32::from_rgb(40, 140, 60)
+                Color::from_rgb8(40, 140, 60)
             };
             segments.push(PromptSegment {
                 text: format!(" {} ", git.format_compact()),
-                fg: egui::Color32::from_rgb(255, 255, 255),
+                fg: Color::from_rgb8(255, 255, 255),
                 bg: Some(bg),
                 bold: false,
                 separator: Some(arrow),
@@ -278,7 +278,7 @@ impl PromptFormatter {
 
         segments.push(PromptSegment {
             text: " ".to_string(),
-            fg: egui::Color32::from_rgb(180, 180, 200),
+            fg: Color::from_rgb8(180, 180, 200),
             bg: None,
             bold: false,
             separator: None,
@@ -298,7 +298,7 @@ impl PromptFormatter {
         let pwd = format_pwd(working_dir);
         segments.push(PromptSegment {
             text: format!("{} ", pwd),
-            fg: egui::Color32::from_rgb(80, 180, 255),
+            fg: Color::from_rgb8(80, 180, 255),
             bg: None,
             bold: true,
             separator: None,
@@ -306,9 +306,9 @@ impl PromptFormatter {
 
         if let Some(git) = git_status {
             let color = if git.modified > 0 || git.untracked > 0 {
-                egui::Color32::from_rgb(255, 100, 100)
+                Color::from_rgb8(255, 100, 100)
             } else {
-                egui::Color32::from_rgb(100, 220, 100)
+                Color::from_rgb8(100, 220, 100)
             };
             segments.push(PromptSegment {
                 text: format!("{} ", git.format_compact()),
@@ -321,17 +321,17 @@ impl PromptFormatter {
 
         for ctx in env_contexts {
             let (icon, color) = match ctx.name.as_str() {
-                "venv" | "conda" => ("\u{1F40D}", egui::Color32::from_rgb(80, 180, 80)),
-                "node" => ("\u{2B22}", egui::Color32::from_rgb(80, 180, 80)),
-                "ruby" => ("\u{1F48E}", egui::Color32::from_rgb(200, 50, 50)),
-                "rust" => ("\u{1F980}", egui::Color32::from_rgb(220, 120, 50)),
-                "go" => ("Go", egui::Color32::from_rgb(0, 173, 216)),
-                "java" => ("J", egui::Color32::from_rgb(200, 50, 50)),
-                "docker" => ("\u{1F433}", egui::Color32::from_rgb(0, 130, 200)),
-                "k8s" => ("\u{2638}", egui::Color32::from_rgb(50, 100, 220)),
-                "aws" => ("AWS", egui::Color32::from_rgb(255, 153, 0)),
-                "terraform" => ("TF", egui::Color32::from_rgb(100, 70, 200)),
-                _ => ("", egui::Color32::from_rgb(180, 180, 200)),
+                "venv" | "conda" => ("\u{1F40D}", Color::from_rgb8(80, 180, 80)),
+                "node" => ("\u{2B22}", Color::from_rgb8(80, 180, 80)),
+                "ruby" => ("\u{1F48E}", Color::from_rgb8(200, 50, 50)),
+                "rust" => ("\u{1F980}", Color::from_rgb8(220, 120, 50)),
+                "go" => ("Go", Color::from_rgb8(0, 173, 216)),
+                "java" => ("J", Color::from_rgb8(200, 50, 50)),
+                "docker" => ("\u{1F433}", Color::from_rgb8(0, 130, 200)),
+                "k8s" => ("\u{2638}", Color::from_rgb8(50, 100, 220)),
+                "aws" => ("AWS", Color::from_rgb8(255, 153, 0)),
+                "terraform" => ("TF", Color::from_rgb8(100, 70, 200)),
+                _ => ("", Color::from_rgb8(180, 180, 200)),
             };
             let text = if icon.is_empty() {
                 format!("{} ", ctx.value)
@@ -349,7 +349,7 @@ impl PromptFormatter {
 
         segments.push(PromptSegment {
             text: "\u{276F} ".to_string(),
-            fg: egui::Color32::from_rgb(100, 220, 100),
+            fg: Color::from_rgb8(100, 220, 100),
             bg: None,
             bold: true,
             separator: None,
@@ -369,7 +369,7 @@ impl PromptFormatter {
         for ctx in env_contexts {
             segments.push(PromptSegment {
                 text: format!("({}) ", ctx.value),
-                fg: egui::Color32::from_rgb(255, 200, 100),
+                fg: Color::from_rgb8(255, 200, 100),
                 bg: None,
                 bold: false,
                 separator: None,
@@ -380,7 +380,7 @@ impl PromptFormatter {
         let hostname = get_hostname();
         segments.push(PromptSegment {
             text: format!("{}@{}", user, hostname),
-            fg: egui::Color32::from_rgb(0, 210, 210),
+            fg: Color::from_rgb8(0, 210, 210),
             bg: None,
             bold: true,
             separator: None,
@@ -388,7 +388,7 @@ impl PromptFormatter {
 
         segments.push(PromptSegment {
             text: " ".to_string(),
-            fg: egui::Color32::GRAY,
+            fg: Color::from_rgb8(128, 128, 128),
             bg: None,
             bold: false,
             separator: None,
@@ -397,7 +397,7 @@ impl PromptFormatter {
         let pwd = format_pwd(working_dir);
         segments.push(PromptSegment {
             text: pwd,
-            fg: egui::Color32::from_rgb(80, 180, 255),
+            fg: Color::from_rgb8(80, 180, 255),
             bg: None,
             bold: true,
             separator: None,
@@ -411,7 +411,7 @@ impl PromptFormatter {
             };
             segments.push(PromptSegment {
                 text: format!(" ({}{}) ", git.branch, dirty),
-                fg: egui::Color32::from_rgb(200, 200, 255),
+                fg: Color::from_rgb8(200, 200, 255),
                 bg: None,
                 bold: false,
                 separator: None,
@@ -419,7 +419,7 @@ impl PromptFormatter {
         } else {
             segments.push(PromptSegment {
                 text: " ".to_string(),
-                fg: egui::Color32::GRAY,
+                fg: Color::from_rgb8(128, 128, 128),
                 bg: None,
                 bold: false,
                 separator: None,
@@ -428,7 +428,7 @@ impl PromptFormatter {
 
         segments.push(PromptSegment {
             text: "> ".to_string(),
-            fg: egui::Color32::from_rgb(100, 220, 100),
+            fg: Color::from_rgb8(100, 220, 100),
             bg: None,
             bold: true,
             separator: None,
@@ -467,7 +467,7 @@ impl PromptFormatter {
                 .fg
                 .as_ref()
                 .and_then(|c| parse_color_string(c))
-                .unwrap_or(egui::Color32::from_rgb(200, 200, 220));
+                .unwrap_or(Color::from_rgb8(200, 200, 220));
             let bg = seg_config.bg.as_ref().and_then(|c| parse_color_string(c));
 
             segments.push(PromptSegment {
@@ -621,7 +621,7 @@ fn format_pwd(working_dir: &Path) -> String {
     }
 }
 
-fn parse_color_string(s: &str) -> Option<egui::Color32> {
+fn parse_color_string(s: &str) -> Option<Color> {
     let s = s.trim().trim_start_matches('#');
     // Reject non-ASCII and non-hex input before slicing so multi-byte UTF-8
     // characters can never cause a panic on a non-char-boundary index.
@@ -629,7 +629,7 @@ fn parse_color_string(s: &str) -> Option<egui::Color32> {
         let r = u8::from_str_radix(&s[0..2], 16).ok()?;
         let g = u8::from_str_radix(&s[2..4], 16).ok()?;
         let b = u8::from_str_radix(&s[4..6], 16).ok()?;
-        Some(egui::Color32::from_rgb(r, g, b))
+        Some(Color::from_rgb8(r, g, b))
     } else {
         None
     }
@@ -720,11 +720,11 @@ mod tests {
     fn test_parse_color_string_valid() {
         assert_eq!(
             parse_color_string("#FF0000"),
-            Some(egui::Color32::from_rgb(255, 0, 0))
+            Some(Color::from_rgb8(255, 0, 0))
         );
         assert_eq!(
             parse_color_string("00FF00"),
-            Some(egui::Color32::from_rgb(0, 255, 0))
+            Some(Color::from_rgb8(0, 255, 0))
         );
     }
 
@@ -754,7 +754,7 @@ mod tests {
             }]);
         let segments = formatter.render_segments(Path::new("/tmp"), None, &[]);
         assert_eq!(segments.len(), 1);
-        assert_eq!(segments[0].fg, egui::Color32::from_rgb(200, 200, 220));
+        assert_eq!(segments[0].fg, Color::from_rgb8(200, 200, 220));
         assert_eq!(segments[0].bg, None);
     }
 

@@ -1,5 +1,5 @@
 site_name: MosaicTerm
-site_description: A modern block-based terminal emulator built in Rust with egui
+site_description: A modern block-based terminal emulator built in Rust with Rune
 site_url: https://djdanielsson.github.io/mosaicterm/
 repo_url: https://github.com/djdanielsson/mosaicterm
 repo_name: djdanielsson/mosaicterm

@@ -1,6 +1,6 @@
 //! Main application structure and state management
 //!
-//! This module contains the core `MosaicTermApp` struct that implements the `eframe::App` trait,
+//! This module owns the terminal state passed to Rune,
 //! providing the main GUI application logic. It handles:
 //!
 //! - **UI Rendering:** Command history blocks, input prompt, status bar
@@ -11,12 +11,12 @@
 //!
 //! ## Architecture
 //!
-//! The app runs in a single-threaded event loop managed by `egui`, with background threads
+//! The app runs in a single-threaded event loop managed by Rune, with background threads
 //! for PTY I/O. Communication happens via async channels.
 //!
 //! ## Module Organization
 //!
-//! - `mod.rs` - Core application struct, eframe::App impl, UI rendering, PTY polling
+//! - `mod.rs` - Application state, PTY polling and command lifecycle
 //! - `async_ops.rs` - Background async task loop for terminal init, direct execution
 //! - `commands.rs` - Command detection and classification (TUI, cd, interactive, exit)
 //! - `context.rs` - Environment context detection (venv, conda, nvm) and git info
@@ -57,18 +57,26 @@
 
 // Submodules
 mod async_ops;
+mod auth;
+mod blocks;
+mod command_input;
+mod fullscreen;
+mod view;
+
+pub(super) use view::launch;
 mod commands;
 mod context;
 mod input;
 #[allow(dead_code)]
 pub mod pane_tree;
 mod persistent;
+mod preview;
 mod prompt;
+mod settings;
 mod ssh;
 
-use eframe::egui;
+use command_input::{CommandInput, HistorySearch, Suggestions};
 use futures::executor;
-use mosaicterm::completion::CompletionProvider;
 use mosaicterm::config::{prompt::PromptFormatter, RuntimeConfig, TerminalConfig};
 use mosaicterm::context::ContextDetector;
 use mosaicterm::error::Result;
@@ -81,11 +89,10 @@ use mosaicterm::terminal::{
     program_status::{ProgramEvent, ProgramStatuses, FEATURE_REPLY},
     Terminal, TerminalFactory,
 };
-use mosaicterm::ui::{CompletionPopup, InputPrompt, MetricsPanel, ScrollableHistory};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
 // Output size limits to prevent memory leaks
 const MAX_OUTPUT_LINES_PER_COMMAND: usize = 10_000;
@@ -103,14 +110,6 @@ fn truncate_output_line(line: &mut String) {
         line.push_str("... [truncated]");
     }
 }
-
-// Atomic flags for native macOS menu bar actions
-#[cfg(target_os = "macos")]
-static NATIVE_MENU_ABOUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-#[cfg(target_os = "macos")]
-static NATIVE_MENU_DEV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-#[cfg(target_os = "macos")]
-static NATIVE_MENU_PERF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Operations on a specific pane's terminal.
 pub(crate) enum AsyncRequest {
@@ -164,7 +163,8 @@ struct PaneSession {
     initializing: bool,
     persistent: Option<PersistentSession>,
     status_message: Option<String>,
-    input_prompt: InputPrompt,
+    input: CommandInput,
+    prompt_text: String,
     prompt_segments: Vec<mosaicterm::config::prompt::PromptSegment>,
     pending_block: Option<String>,
     expect_command_echo: bool,
@@ -181,8 +181,10 @@ struct PaneSession {
     /// It is kept as the last line of the pending block and replaced as more
     /// output arrives or when the line completes.
     live_partial_line: Option<String>,
-    tui_overlay: mosaicterm::ui::TuiOverlay,
-    ssh_prompt_overlay: mosaicterm::ui::SshPromptOverlay,
+    tui_overlay: mosaicterm::terminal::tui::TuiScreen,
+    viewport: [f32; 2],
+    waiting_for_prompt: bool,
+    auth_prompt: Option<auth::AuthPrompt>,
     ssh_prompt_buffer: String,
     ssh_session_active: bool,
     ssh_session_command: Option<String>,
@@ -196,22 +198,6 @@ impl PaneSession {
     }
 }
 
-struct BlockMenu {
-    block_id: String,
-    position: egui::Pos2,
-    layer: egui::LayerId,
-    selected_output: Option<String>,
-}
-
-enum BlockAction {
-    CopySelection,
-    CopyCommand,
-    CopyOutput,
-    CopyBoth,
-    Rerun,
-    Interrupt,
-}
-
 /// Main MosaicTerm application
 pub struct MosaicTermApp {
     /// Centralized state manager - single source of truth
@@ -221,21 +207,16 @@ pub struct MosaicTermApp {
     pane_focus_requested: bool,
     /// PTY manager for process management (with per-terminal locking)
     pty_manager: Arc<PtyManager>,
-    /// UI components
-    block_menu: Option<BlockMenu>,
-    scrollable_history: ScrollableHistory,
-    completion_popup: CompletionPopup,
-    metrics_panel: MetricsPanel,
+    suggestions: Suggestions,
+    show_metrics: bool,
     /// Runtime configuration
     runtime_config: RuntimeConfig,
-    /// Completion provider
-    completion_provider: CompletionProvider,
     /// History manager for persistent command history
     history_manager: mosaicterm::history::HistoryManager,
-    /// Ghost completion text (shown dimmed after cursor, accepted with Tab or Right arrow)
-    ghost_completion: Option<String>,
-    /// Whether custom fonts have been loaded
-    fonts_loaded: bool,
+    settings: settings::Settings,
+    theme_revision: u64,
+    next_stats: f64,
+    block_menu: Option<blocks::BlockMenu>,
     /// Whether to show the About dialog
     show_about_dialog: bool,
     /// Whether to show the Dev panel
@@ -244,33 +225,25 @@ pub struct MosaicTermApp {
     startup_messages: Vec<String>,
     /// Whether the application window currently has OS focus
     window_has_focus: bool,
-    /// Flag to show history search popup
-    history_search_active: bool,
-    /// Current history search query
-    history_search_query: String,
-    /// Flag to request focus on history search input (set when popup opens)
-    history_search_needs_focus: bool,
+    history_search: HistorySearch,
     /// Prompt formatter for custom prompts
     prompt_formatter: PromptFormatter,
     /// Context detector for environment tracking (venv, nvm, conda, etc.)
     context_detector: ContextDetector,
     /// Tokio runtime for async operations
-    #[allow(dead_code)]
     runtime: tokio::runtime::Runtime,
     /// Channel for sending async requests from UI to background
     async_tx: mpsc::UnboundedSender<AsyncRequest>,
     /// Channel for receiving async results from background to UI
     async_rx: mpsc::UnboundedReceiver<AsyncResult>,
-    /// UI color theme (cached egui colors from config)
-    ui_colors: mosaicterm::ui::UiColors,
     /// Tool availability detection (Phase 5)
     tool_availability: ToolAvailability,
     sessions: persistent::SessionPanel,
-    /// Set when a context menu is opened this frame so the outside-click
-    /// handler does not immediately close it on the opening click.
-    context_menu_just_opened: bool,
     /// Request scrolling the command history to the newest block.
     scroll_history_to_bottom: bool,
+    tui_viewport: [f32; 2],
+    last_tui_escape: Option<f64>,
+    next_tick: f64,
 }
 
 /// Detected tool availability on the system
@@ -576,123 +549,6 @@ fn find_app_icon_path() -> Option<String> {
 
 /// Set up the native macOS menu bar with About and Dev menu items.
 /// This adds items to the existing native app menu that macOS provides.
-#[cfg(target_os = "macos")]
-#[allow(deprecated)]
-pub fn setup_native_menu_bar() {
-    #[allow(unused_imports)]
-    use cocoa::appkit::{NSApp, NSMenu, NSMenuItem};
-    use cocoa::base::{nil, selector};
-    use cocoa::foundation::{NSAutoreleasePool, NSString};
-    use objc::declare::ClassDecl;
-    use objc::runtime::{Class, Object, Sel};
-    #[allow(unused_imports)]
-    use objc::{msg_send, sel, sel_impl};
-
-    unsafe {
-        let _pool = NSAutoreleasePool::new(nil);
-        let app = NSApp();
-
-        // Create our menu action handler class
-        let handler_class_name = "MosaicTermMenuHandler";
-        if Class::get(handler_class_name).is_none() {
-            let superclass = Class::get("NSObject").unwrap();
-            let mut decl = ClassDecl::new(handler_class_name, superclass).unwrap();
-
-            extern "C" fn about_action(_this: &Object, _cmd: Sel, _sender: *mut Object) {
-                NATIVE_MENU_ABOUT.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            extern "C" fn dev_action(_this: &Object, _cmd: Sel, _sender: *mut Object) {
-                NATIVE_MENU_DEV.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            extern "C" fn perf_action(_this: &Object, _cmd: Sel, _sender: *mut Object) {
-                NATIVE_MENU_PERF.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-
-            decl.add_method(
-                selector("aboutAction:"),
-                about_action as extern "C" fn(&Object, Sel, *mut Object),
-            );
-            decl.add_method(
-                selector("devAction:"),
-                dev_action as extern "C" fn(&Object, Sel, *mut Object),
-            );
-            decl.add_method(
-                selector("perfAction:"),
-                perf_action as extern "C" fn(&Object, Sel, *mut Object),
-            );
-
-            decl.register();
-        }
-
-        let handler_class = Class::get(handler_class_name).unwrap();
-        let handler: *mut Object = objc::msg_send![handler_class, new];
-        // Handler is retained by menu items via setTarget; `new` returns +1 refcount
-        // which keeps it alive for the app's lifetime.
-
-        // Get the main menu
-        let main_menu: *mut Object = objc::msg_send![app, mainMenu];
-        if main_menu.is_null() {
-            return;
-        }
-
-        // Get the app menu (first submenu = "MosaicTerm" menu)
-        let app_menu_item: *mut Object = objc::msg_send![main_menu, itemAtIndex: 0_isize];
-        if app_menu_item.is_null() {
-            return;
-        }
-        let app_menu: *mut Object = objc::msg_send![app_menu_item, submenu];
-        if app_menu.is_null() {
-            return;
-        }
-
-        // Insert "About MosaicTerm" at position 0
-        let about_title = NSString::alloc(nil).init_str("About MosaicTerm");
-        let about_key = NSString::alloc(nil).init_str("");
-        let about_item: *mut Object = objc::msg_send![
-            NSMenuItem::alloc(nil),
-            initWithTitle: about_title
-            action: selector("aboutAction:")
-            keyEquivalent: about_key
-        ];
-        let _: () = objc::msg_send![about_item, setTarget: handler];
-        let _: () = objc::msg_send![app_menu, insertItem: about_item atIndex: 0_isize];
-
-        // Insert separator after About
-        let sep: *mut Object = objc::msg_send![Class::get("NSMenuItem").unwrap(), separatorItem];
-        let _: () = objc::msg_send![app_menu, insertItem: sep atIndex: 1_isize];
-
-        // Create "Dev" menu in the main menu bar
-        let dev_menu = NSMenu::alloc(nil).initWithTitle_(NSString::alloc(nil).init_str("Dev"));
-
-        let perf_title = NSString::alloc(nil).init_str("Performance Metrics");
-        let perf_key = NSString::alloc(nil).init_str("");
-        let perf_item: *mut Object = objc::msg_send![
-            NSMenuItem::alloc(nil),
-            initWithTitle: perf_title
-            action: selector("perfAction:")
-            keyEquivalent: perf_key
-        ];
-        let _: () = objc::msg_send![perf_item, setTarget: handler];
-        let _: () = objc::msg_send![dev_menu, addItem: perf_item];
-
-        let log_title = NSString::alloc(nil).init_str("Startup Log");
-        let log_key = NSString::alloc(nil).init_str("");
-        let log_item: *mut Object = objc::msg_send![
-            NSMenuItem::alloc(nil),
-            initWithTitle: log_title
-            action: selector("devAction:")
-            keyEquivalent: log_key
-        ];
-        let _: () = objc::msg_send![log_item, setTarget: handler];
-        let _: () = objc::msg_send![dev_menu, addItem: log_item];
-
-        // Add Dev menu to main menu bar
-        let dev_menu_item: *mut Object = msg_send![NSMenuItem::alloc(nil), init];
-        let _: () = objc::msg_send![dev_menu_item, setSubmenu: dev_menu];
-        let _: () = objc::msg_send![main_menu, addItem: dev_menu_item];
-    }
-}
-
 fn command_exists(cmd: &str) -> bool {
     #[cfg(unix)]
     {
@@ -723,28 +579,18 @@ impl Default for MosaicTermApp {
 }
 
 impl MosaicTermApp {
-    /// Create a new MosaicTerm application instance
     pub fn new() -> Self {
-        info!("Initializing MosaicTerm application");
-
-        // Create PTY manager (with per-terminal locking for better concurrency)
-        let pty_manager = Arc::new(PtyManager::new());
-
-        // Create terminal factory
-        let terminal_factory = TerminalFactory::new(pty_manager.clone());
-
-        // Create UI components
-        let scrollable_history = ScrollableHistory::new();
-        let completion_popup = CompletionPopup::new();
-        let metrics_panel = MetricsPanel::new();
-
-        let runtime_config = RuntimeConfig::new().unwrap_or_else(|e| {
-            error!("Failed to create runtime config: {}", e);
-            warn!("Using minimal default configuration to continue");
-
-            // Create a minimal working config instead of panicking
+        let config = RuntimeConfig::new().unwrap_or_else(|error| {
+            warn!("Could not load configuration: {error}. Using defaults");
             RuntimeConfig::new_minimal()
         });
+        Self::with_config(config)
+    }
+
+    /// Create an application using the configuration already resolved by the launcher.
+    pub fn with_config(runtime_config: RuntimeConfig) -> Self {
+        let pty_manager = Arc::new(PtyManager::new());
+        let terminal_factory = TerminalFactory::new(pty_manager.clone());
 
         // Create prompt formatter from config with style and custom segments
         let prompt_format = runtime_config.config().terminal.prompt_format.clone();
@@ -759,11 +605,9 @@ impl MosaicTermApp {
             .with_custom_segments(prompt_segments);
 
         // Create input prompt with initial prompt rendering
-        let mut input_prompt = InputPrompt::new();
-        let working_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+        let working_dir = Self::initial_working_dir(&runtime_config.config().terminal);
         let initial_prompt = prompt_formatter.render(&working_dir);
         info!("Initial prompt rendered as: '{}'", initial_prompt);
-        input_prompt.set_prompt(&initial_prompt);
 
         // Create Tokio runtime for async operations
         // Try multi-threaded first, fallback to single-threaded if that fails
@@ -810,18 +654,6 @@ impl MosaicTermApp {
             .clone();
         let pane_tree = pane_tree::PaneTree::new(pane_tree::Pane::new("pane-0".into(), session_id));
 
-        // Create UI colors from theme before moving runtime_config
-        let theme = &runtime_config.config().ui.theme;
-        info!(
-            "🎨 Theme colors loaded - background: {:?}, foreground: {:?}",
-            theme.background, theme.foreground
-        );
-        info!(
-            "🎨 Block colors - status_running: {:?}, status_completed: {:?}",
-            theme.blocks.status_running, theme.blocks.status_completed
-        );
-        let ui_colors = mosaicterm::ui::UiColors::from_theme(theme);
-
         let tool_availability = ToolAvailability::detect();
         info!(
             "Detected tools: fzf={}, zoxide={}, tmux={}, fd={}, bat={}, eza={}",
@@ -833,57 +665,46 @@ impl MosaicTermApp {
             tool_availability.eza
         );
 
+        let mut settings = settings::Settings::default();
+        settings.set_shortcuts(&runtime_config.config().key_bindings);
+
         Self {
             state_manager,
             pane: PaneSession {
-                input_prompt,
+                prompt_text: initial_prompt,
                 ..Default::default()
             },
             pane_tree,
             pane_focus_requested: true,
             pty_manager,
-            block_menu: None,
-            scrollable_history,
-            completion_popup,
-            metrics_panel,
+            suggestions: Suggestions::default(),
+            show_metrics: false,
             runtime_config,
-            completion_provider: CompletionProvider::new(),
             history_manager: mosaicterm::history::HistoryManager::new().unwrap_or_else(|e| {
                 error!("Failed to create history manager: {}", e);
                 mosaicterm::history::HistoryManager::default()
             }),
-            ghost_completion: None,
-            fonts_loaded: false,
+            settings,
+            theme_revision: 0,
+            next_stats: 0.0,
+            block_menu: None,
             show_about_dialog: false,
             show_dev_panel: false,
             startup_messages: Vec::new(),
             window_has_focus: true,
-            history_search_active: false,
-            history_search_query: String::new(),
-            history_search_needs_focus: false,
+            history_search: HistorySearch::default(),
             prompt_formatter,
             context_detector: ContextDetector::new(),
             runtime,
             async_tx: request_tx,
             async_rx: result_rx,
-            ui_colors,
             tool_availability,
             sessions: persistent::SessionPanel::default(),
-            context_menu_just_opened: false,
             scroll_history_to_bottom: false,
+            tui_viewport: [0.0; 2],
+            last_tui_escape: None,
+            next_tick: 0.0,
         }
-    }
-
-    /// Create application with runtime configuration
-    pub fn with_config(runtime_config: RuntimeConfig) -> Self {
-        let mut app = Self::new();
-        app.prompt_formatter =
-            PromptFormatter::new(runtime_config.config().terminal.prompt_format.clone())
-                .with_style(runtime_config.config().prompt.style.clone())
-                .with_custom_segments(runtime_config.config().prompt.segments.clone());
-        app.ui_colors = mosaicterm::ui::UiColors::from_theme(&runtime_config.config().ui.theme);
-        app.runtime_config = runtime_config;
-        app
     }
 
     fn initial_working_dir(config: &TerminalConfig) -> PathBuf {
@@ -1012,7 +833,8 @@ impl MosaicTermApp {
         self.scroll_history_to_bottom = true;
 
         if is_tui {
-            self.pane.tui_overlay.start(command, handle.id);
+            self.pane.tui_overlay.start(command);
+            self.last_tui_escape = None;
         }
         Ok(())
     }
@@ -1032,13 +854,12 @@ impl MosaicTermApp {
             self.pane.ssh_remote_prompt.as_deref(),
             self.pane.ssh_session_command.as_deref(),
         );
-        let prompt_str: String = self
+        self.pane.prompt_text = self
             .pane
             .prompt_segments
             .iter()
-            .map(|s| s.text.clone())
+            .map(|s| s.text.as_str())
             .collect();
-        self.pane.input_prompt.set_prompt(&prompt_str);
     }
 
     /// Update active environment contexts based on current shell environment
@@ -1143,16 +964,6 @@ impl MosaicTermApp {
     pub fn update_state(&mut self) {
         let terminal_ready = self.pane.terminal.is_some();
         self.state_manager.set_terminal_ready(terminal_ready);
-
-        // Update UI components if needed
-        self.update_ui_components();
-    }
-
-    /// Update UI components with latest data
-    fn update_ui_components(&mut self) {
-        // Update command blocks with current history
-        // This would be called when command history changes
-        debug!("UI components updated");
     }
 
     /// Set status message
@@ -1172,12 +983,6 @@ impl MosaicTermApp {
     /// Stop loading indicator
     pub fn stop_loading(&mut self) {
         self.state_manager.set_loading(false, None);
-    }
-
-    /// Get loading spinner character for current frame
-    fn loading_spinner(&self) -> &'static str {
-        const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-        SPINNER_FRAMES[self.state_manager.loading_frame() % SPINNER_FRAMES.len()]
     }
 
     /// Convert technical error to user-friendly message
@@ -1296,872 +1101,7 @@ impl MosaicTermApp {
         }
     }
 
-    fn render_about_dialog(&mut self, ctx: &egui::Context) {
-        let mut open = self.show_about_dialog;
-        egui::Window::new("About MosaicTerm")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(380.0)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        egui::RichText::new("MosaicTerm")
-                            .font(egui::FontId::proportional(22.0))
-                            .color(self.ui_colors.accent)
-                            .strong(),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                            .font(egui::FontId::monospace(13.0))
-                            .color(egui::Color32::from_rgb(160, 160, 180)),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new("A block-based terminal emulator")
-                            .font(egui::FontId::proportional(12.0))
-                            .color(egui::Color32::from_rgb(140, 140, 160)),
-                    );
-                });
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(6.0);
-
-                // Configuration
-                let cfg = self.runtime_config.config();
-                ui.label(
-                    egui::RichText::new("Configuration")
-                        .font(egui::FontId::monospace(11.0))
-                        .color(self.ui_colors.accent)
-                        .strong(),
-                );
-                ui.add_space(2.0);
-
-                let info_color = egui::Color32::from_rgb(160, 160, 180);
-                let label_color = egui::Color32::from_rgb(120, 120, 140);
-
-                for (label, value) in [
-                    ("Font", cfg.ui.font_family.as_str()),
-                    ("Font size", &cfg.ui.font_size.to_string()),
-                    ("Prompt style", &format!("{:?}", cfg.prompt.style)),
-                    ("Shell", &cfg.terminal.shell().0.display().to_string()),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("{:>12}:", label))
-                                .font(egui::FontId::monospace(11.0))
-                                .color(label_color),
-                        );
-                        ui.label(
-                            egui::RichText::new(value)
-                                .font(egui::FontId::monospace(11.0))
-                                .color(info_color),
-                        );
-                    });
-                }
-
-                ui.add_space(8.0);
-
-                // Tool integrations
-                ui.label(
-                    egui::RichText::new("Tool Integrations")
-                        .font(egui::FontId::monospace(11.0))
-                        .color(self.ui_colors.accent)
-                        .strong(),
-                );
-                ui.add_space(2.0);
-
-                let tools = &self.tool_availability;
-                for (name, avail) in [
-                    ("fzf", tools.fzf),
-                    ("zoxide", tools.zoxide),
-                    ("tmux", tools.tmux),
-                    ("fd", tools.fd),
-                    ("bat", tools.bat),
-                    ("eza", tools.eza),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("{:>12}:", name))
-                                .font(egui::FontId::monospace(11.0))
-                                .color(label_color),
-                        );
-                        let (icon, color) = if avail {
-                            ("found", egui::Color32::from_rgb(100, 200, 100))
-                        } else {
-                            ("not found", egui::Color32::from_rgb(120, 120, 140))
-                        };
-                        ui.label(
-                            egui::RichText::new(icon)
-                                .font(egui::FontId::monospace(11.0))
-                                .color(color),
-                        );
-                    });
-                }
-
-                ui.add_space(8.0);
-
-                // Startup log
-                if !self.startup_messages.is_empty() {
-                    ui.label(
-                        egui::RichText::new("Startup Log")
-                            .font(egui::FontId::monospace(11.0))
-                            .color(self.ui_colors.accent)
-                            .strong(),
-                    );
-                    ui.add_space(2.0);
-                    for msg in &self.startup_messages {
-                        ui.label(
-                            egui::RichText::new(msg)
-                                .font(egui::FontId::monospace(10.0))
-                                .color(egui::Color32::from_rgb(140, 140, 160)),
-                        );
-                    }
-                }
-
-                ui.add_space(8.0);
-
-                // Platform info
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} {} | Rust {} | egui {}",
-                            std::env::consts::OS,
-                            std::env::consts::ARCH,
-                            "stable",
-                            "0.24",
-                        ))
-                        .font(egui::FontId::monospace(9.0))
-                        .color(egui::Color32::from_rgb(100, 100, 120)),
-                    );
-                });
-            });
-        self.show_about_dialog = open;
-    }
-
-    fn render_dev_panel(&mut self, ctx: &egui::Context) {
-        let mut open = self.show_dev_panel;
-        egui::Window::new("Dev Info")
-            .open(&mut open)
-            .collapsible(true)
-            .resizable(true)
-            .default_width(420.0)
-            .show(ctx, |ui| {
-                let label_color = egui::Color32::from_rgb(120, 120, 140);
-                let info_color = egui::Color32::from_rgb(160, 160, 180);
-
-                ui.label(
-                    egui::RichText::new("Startup Messages")
-                        .font(egui::FontId::monospace(11.0))
-                        .color(self.ui_colors.accent)
-                        .strong(),
-                );
-                ui.add_space(2.0);
-                if self.startup_messages.is_empty() {
-                    ui.label(
-                        egui::RichText::new("(none)")
-                            .font(egui::FontId::monospace(10.0))
-                            .color(label_color),
-                    );
-                } else {
-                    for msg in &self.startup_messages {
-                        ui.label(
-                            egui::RichText::new(msg)
-                                .font(egui::FontId::monospace(10.0))
-                                .color(info_color),
-                        );
-                    }
-                }
-                ui.add_space(8.0);
-
-                ui.label(
-                    egui::RichText::new("Runtime State")
-                        .font(egui::FontId::monospace(11.0))
-                        .color(self.ui_colors.accent)
-                        .strong(),
-                );
-                ui.add_space(2.0);
-
-                let cmd_count = self
-                    .state_manager
-                    .command_history()
-                    .map(|h| h.len())
-                    .unwrap_or(0);
-                let working_dir = self
-                    .pane
-                    .terminal
-                    .as_ref()
-                    .map(|t| t.get_working_directory().display().to_string())
-                    .unwrap_or_else(|| "(no terminal)".to_string());
-
-                for (k, v) in [
-                    (
-                        "Terminal ready",
-                        self.state_manager.is_terminal_ready().to_string(),
-                    ),
-                    ("Working dir", working_dir),
-                    ("Command count", cmd_count.to_string()),
-                    ("TUI overlay", self.pane.tui_overlay.is_active().to_string()),
-                    (
-                        "SSH session",
-                        self.pane.ssh_prompt_overlay.is_active().to_string(),
-                    ),
-                    (
-                        "Prompt style",
-                        format!("{:?}", self.runtime_config.config().prompt.style),
-                    ),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("{:>16}:", k))
-                                .font(egui::FontId::monospace(10.0))
-                                .color(label_color),
-                        );
-                        ui.label(
-                            egui::RichText::new(&v)
-                                .font(egui::FontId::monospace(10.0))
-                                .color(info_color),
-                        );
-                    });
-                }
-
-                ui.add_space(8.0);
-
-                ui.label(
-                    egui::RichText::new("Platform")
-                        .font(egui::FontId::monospace(11.0))
-                        .color(self.ui_colors.accent)
-                        .strong(),
-                );
-                ui.add_space(2.0);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} {} | Rust stable | egui 0.24",
-                        std::env::consts::OS,
-                        std::env::consts::ARCH,
-                    ))
-                    .font(egui::FontId::monospace(9.0))
-                    .color(egui::Color32::from_rgb(100, 100, 120)),
-                );
-            });
-        self.show_dev_panel = open;
-    }
-
-    fn render_context_menu(&mut self, ctx: &egui::Context) {
-        let Some(menu) = self.block_menu.take() else {
-            return;
-        };
-        let _ = menu.layer;
-        let block_data = self
-            .state_manager
-            .get_command_history()
-            .iter()
-            .find(|block| block.id == menu.block_id)
-            .map(|block| {
-                (
-                    block.command.clone(),
-                    block.status,
-                    block
-                        .output
-                        .iter()
-                        .map(|line| line.text.clone())
-                        .collect::<Vec<_>>(),
-                )
-            });
-        let Some((command, status, output_lines)) = block_data else {
-            return;
-        };
-
-        let just_opened = std::mem::take(&mut self.context_menu_just_opened);
-        let can_rerun = self.can_submit_command();
-        let has_output = !output_lines.is_empty();
-        let is_running = self.pane.pending_block.as_ref() == Some(&menu.block_id);
-        let (status_label, status_color) = match status {
-            ExecutionStatus::Running => ("running", self.ui_colors.blocks.status_running),
-            ExecutionStatus::Completed => ("ok", self.ui_colors.blocks.status_completed),
-            ExecutionStatus::Failed => ("fail", self.ui_colors.blocks.status_failed),
-            ExecutionStatus::Cancelled => ("cancel", self.ui_colors.blocks.status_cancelled),
-            ExecutionStatus::Pending => ("pending", self.ui_colors.blocks.status_pending),
-            ExecutionStatus::TuiMode => ("tui", self.ui_colors.blocks.status_tui),
-        };
-
-        let preview: String = if command.chars().count() > 34 {
-            let mut shortened: String = command.chars().take(31).collect();
-            shortened.push_str("...");
-            shortened
-        } else {
-            command.clone()
-        };
-
-        let menu_width = 240.0;
-        let estimated_height = 246.0;
-        let screen = ctx.content_rect();
-        let pos = egui::pos2(
-            menu.position.x.clamp(
-                screen.left() + 6.0,
-                (screen.right() - menu_width - 6.0).max(screen.left() + 6.0),
-            ),
-            menu.position.y.clamp(
-                screen.top() + 6.0,
-                (screen.bottom() - estimated_height - 6.0).max(screen.top() + 6.0),
-            ),
-        );
-
-        let menu_bg = egui::Color32::from_rgb(
-            self.ui_colors.background.r().saturating_add(18),
-            self.ui_colors.background.g().saturating_add(18),
-            self.ui_colors.background.b().saturating_add(24),
-        );
-        let border_color = egui::Color32::from_rgb(
-            self.ui_colors.background.r().saturating_add(42),
-            self.ui_colors.background.g().saturating_add(42),
-            self.ui_colors.background.b().saturating_add(58),
-        );
-        let text_color = self.ui_colors.blocks.command_text;
-        let muted_color = self.ui_colors.blocks.timestamp;
-        let hover_fill = egui::Color32::from_rgba_unmultiplied(
-            self.ui_colors.accent.r(),
-            self.ui_colors.accent.g(),
-            self.ui_colors.accent.b(),
-            55,
-        );
-        let pressed_fill = egui::Color32::from_rgba_unmultiplied(
-            self.ui_colors.accent.r(),
-            self.ui_colors.accent.g(),
-            self.ui_colors.accent.b(),
-            90,
-        );
-
-        let mut chosen: Option<BlockAction> = None;
-        let area_response =
-            egui::Area::new(egui::Id::unique(("command-block-menu", &menu.block_id)))
-                .order(egui::Order::Foreground)
-                .fixed_pos(pos)
-                .show(ctx, |ui| {
-                    egui::Frame::new()
-                        .fill(menu_bg)
-                        .stroke(egui::Stroke::new(1.0_f32, border_color))
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::same(6))
-                        .shadow(egui::Shadow {
-                            offset: [0, 6],
-                            blur: 18,
-                            spread: 0,
-                            color: egui::Color32::from_black_alpha(130),
-                        })
-                        .show(ui, |ui| {
-                            ui.set_width(menu_width - 12.0);
-
-                            // Header with status and command preview
-                            ui.horizontal(|ui| {
-                                let (dot_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(10.0, 16.0),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter()
-                                    .circle_filled(dot_rect.center(), 3.0, status_color);
-                                ui.add_space(2.0);
-                                ui.label(
-                                    egui::RichText::new(&preview)
-                                        .font(egui::FontId::monospace(11.0))
-                                        .color(muted_color),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            egui::RichText::new(status_label)
-                                                .font(egui::FontId::monospace(10.0))
-                                                .color(status_color),
-                                        );
-                                    },
-                                );
-                            });
-
-                            ui.add_space(5.0);
-                            ui.separator();
-                            ui.add_space(3.0);
-
-                            let row_width = ui.available_width();
-                            let mut menu_item =
-                                |ui: &mut egui::Ui,
-                                 label: &str,
-                                 enabled: bool,
-                                 action: BlockAction| {
-                                    let (rect, response) = ui.allocate_exact_size(
-                                        egui::vec2(row_width, 28.0),
-                                        egui::Sense::click(),
-                                    );
-                                    let response = if enabled {
-                                        response.on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    } else {
-                                        response
-                                    };
-                                    let hovered = enabled && response.hovered();
-                                    let pressed = enabled && response.is_pointer_button_down_on();
-                                    let row_rect = rect.shrink2(egui::vec2(0.0, 1.0));
-
-                                    if pressed || hovered {
-                                        ui.painter().rect_filled(
-                                            row_rect,
-                                            egui::CornerRadius::same(5),
-                                            if pressed { pressed_fill } else { hover_fill },
-                                        );
-                                    }
-                                    if hovered || pressed {
-                                        let stripe = egui::Rect::from_min_max(
-                                            egui::pos2(row_rect.left(), row_rect.top() + 5.0),
-                                            egui::pos2(
-                                                row_rect.left() + 2.5,
-                                                row_rect.bottom() - 5.0,
-                                            ),
-                                        );
-                                        ui.painter().rect_filled(
-                                            stripe,
-                                            egui::CornerRadius::same(2),
-                                            self.ui_colors.accent,
-                                        );
-                                    }
-
-                                    let label_color = if !enabled {
-                                        muted_color.gamma_multiply(0.55)
-                                    } else if hovered || pressed {
-                                        egui::Color32::WHITE
-                                    } else {
-                                        text_color
-                                    };
-                                    ui.painter().text(
-                                        egui::pos2(row_rect.left() + 12.0, row_rect.center().y),
-                                        egui::Align2::LEFT_CENTER,
-                                        label,
-                                        egui::FontId::proportional(13.0),
-                                        label_color,
-                                    );
-
-                                    if enabled && response.clicked() {
-                                        chosen = Some(action);
-                                    }
-                                };
-
-                            if menu.selected_output.is_some() {
-                                menu_item(ui, "Copy Selection", true, BlockAction::CopySelection);
-                            }
-                            menu_item(ui, "Copy Command", true, BlockAction::CopyCommand);
-                            menu_item(ui, "Copy Output", has_output, BlockAction::CopyOutput);
-                            menu_item(ui, "Copy Both", has_output, BlockAction::CopyBoth);
-
-                            ui.add_space(3.0);
-                            ui.separator();
-                            ui.add_space(3.0);
-
-                            menu_item(ui, "Rerun Command", can_rerun, BlockAction::Rerun);
-                            if is_running {
-                                menu_item(ui, "Kill Command", true, BlockAction::Interrupt);
-                            }
-                        });
-                });
-
-        let action_taken = chosen.is_some();
-        if let Some(action) = chosen {
-            match action {
-                BlockAction::CopySelection => {
-                    if let Some(selection) = menu.selected_output.clone() {
-                        ctx.copy_text(selection);
-                    }
-                }
-                BlockAction::CopyCommand => ctx.copy_text(command.clone()),
-                BlockAction::CopyOutput => ctx.copy_text(output_lines.join("\n")),
-                BlockAction::CopyBoth => {
-                    ctx.copy_text(format!("{}\n{}", command, output_lines.join("\n")))
-                }
-                BlockAction::Rerun => {
-                    match executor::block_on(self.handle_command_input(command.clone())) {
-                        Ok(()) => self.pane.input_prompt.add_to_history(command),
-                        Err(error) => {
-                            self.set_status_message(Some(self.user_friendly_error(&error)))
-                        }
-                    }
-                }
-                BlockAction::Interrupt => {
-                    self.handle_interrupt_specific_command(menu.block_id.clone())
-                }
-            }
-        }
-
-        let menu_rect = area_response.response.rect;
-        let close = action_taken
-            || (!just_opened
-                && (ctx.input(|i| i.key_pressed(egui::Key::Escape))
-                    || (ctx.input(|i| i.pointer.any_click())
-                        && ctx
-                            .input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()))
-                            .is_some_and(|pos| !menu_rect.contains(pos)))));
-        if !close {
-            self.block_menu = Some(menu);
-        }
-    }
-}
-
-impl eframe::App for MosaicTermApp {
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        // Own a clone so we can pass `&mut ui` to nested UIs (e.g. TUI overlay) while still using ctx.
-        let ctx_owned = ui.ctx().clone();
-        let ctx: &egui::Context = &ctx_owned;
-
-        // Track window focus state for background notifications
-        self.window_has_focus = ctx.input(|i| i.focused);
-
-        // Handle keyboard shortcut for performance metrics (Ctrl+Shift+P)
-        if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::P)) {
-            self.metrics_panel.toggle();
-        }
-
-        // Auto-refresh completion cache if needed (checks every frame but only refreshes after 5 min timeout)
-        if let Err(e) = self.completion_provider.refresh_command_cache_if_needed() {
-            debug!("Failed to refresh completion cache: {}", e);
-        }
-
-        // Update memory statistics periodically (every 5 seconds)
-        {
-            use std::sync::Mutex;
-            static LAST_STATS_UPDATE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-            let now = std::time::Instant::now();
-            if let Ok(mut last_time) = LAST_STATS_UPDATE.lock() {
-                let should_update = match *last_time {
-                    None => true,
-                    Some(prev) => now.duration_since(prev).as_secs() >= 5,
-                };
-
-                if should_update {
-                    self.state_manager.update_memory_stats();
-                    *last_time = Some(now);
-                }
-            } else {
-                debug!("Stats update mutex is poisoned, skipping stats update");
-            }
-        }
-
-        if !self.state_manager.is_initialization_attempted() {
-            self.state_manager.set_initialization_attempted(true);
-            self.initialize_session_layout();
-        }
-        self.poll_async_results();
-        self.poll_panes();
-
-        // Update application state
-        self.update_state();
-
-        // Animate loading spinner if active
-        if self.state_manager.is_loading() {
-            self.state_manager.increment_loading_frame();
-
-            ctx.request_repaint(); // Keep animating
-        }
-
-        // Update window title with application state
-        self.update_window_title(frame);
-
-        // Load custom fonts and set up native menu bar on first frame
-        if !self.fonts_loaded {
-            self.load_fonts(ctx);
-            self.fonts_loaded = true;
-
-            #[cfg(target_os = "macos")]
-            setup_native_menu_bar();
-        }
-
-        // Set up visual style
-        self.setup_visual_style(ctx);
-
-        // Handle keyboard shortcuts
-        self.handle_keyboard_shortcuts(ctx, frame);
-
-        // Show loading overlay if active
-        if self.state_manager.is_loading() {
-            egui::Area::new(egui::Id::unique("loading_overlay"))
-                .fixed_pos(egui::pos2(10.0, 10.0))
-                .show(ctx, |ui| {
-                    let frame = egui::Frame::new()
-                        .fill(egui::Color32::from_rgba_premultiplied(30, 30, 40, 240))
-                        .stroke(egui::Stroke::new(
-                            1.0_f32,
-                            egui::Color32::from_rgb(100, 100, 200),
-                        ))
-                        .inner_margin(egui::Margin::symmetric(12, 8))
-                        .corner_radius(egui::CornerRadius::same(4));
-
-                    frame.show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(self.loading_spinner())
-                                    .size(20.0)
-                                    .color(egui::Color32::from_rgb(100, 200, 255)),
-                            );
-                            let loading_msg = self.state_manager.loading_message();
-                            if !loading_msg.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(loading_msg)
-                                        .size(14.0)
-                                        .color(egui::Color32::from_rgb(200, 200, 200)),
-                                );
-                            }
-                        });
-                    });
-                });
-        }
-
-        // Show error dialog if present
-        if let Some(error) = self.state_manager.error_dialog() {
-            let error_clone = error.clone();
-            egui::Window::new(&error_clone.title)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .resizable(false)
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    ui.set_min_width(400.0);
-                    ui.set_max_width(600.0);
-
-                    // Error icon and message
-                    ui.horizontal(|ui| {
-                        let icon = if error_clone.is_critical {
-                            "⛔"
-                        } else {
-                            "⚠️"
-                        };
-                        let icon_color = if error_clone.is_critical {
-                            egui::Color32::from_rgb(220, 50, 50)
-                        } else {
-                            egui::Color32::from_rgb(255, 165, 0)
-                        };
-
-                        ui.label(egui::RichText::new(icon).size(32.0).color(icon_color));
-
-                        ui.vertical(|ui| {
-                            ui.label(
-                                egui::RichText::new(&error_clone.message)
-                                    .size(14.0)
-                                    .color(egui::Color32::from_rgb(220, 220, 220)),
-                            );
-                        });
-                    });
-
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(5.0);
-
-                    // OK button
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button(egui::RichText::new("  OK  ").size(14.0))
-                            .clicked()
-                        {
-                            self.state_manager.clear_error();
-                        }
-                    });
-                });
-        }
-
-        // Session restore dialog (Phase 4)
-        if self.sessions.open {
-            self.render_sessions(ctx);
-        }
-
-        // Check for native menu bar actions (set by macOS menu callbacks)
-        #[cfg(target_os = "macos")]
-        {
-            use std::sync::atomic::Ordering;
-            if NATIVE_MENU_ABOUT.load(Ordering::Relaxed) {
-                NATIVE_MENU_ABOUT.store(false, Ordering::Relaxed);
-                self.show_about_dialog = true;
-            }
-            if NATIVE_MENU_DEV.load(Ordering::Relaxed) {
-                NATIVE_MENU_DEV.store(false, Ordering::Relaxed);
-                self.show_dev_panel = !self.show_dev_panel;
-            }
-            if NATIVE_MENU_PERF.load(Ordering::Relaxed) {
-                NATIVE_MENU_PERF.store(false, Ordering::Relaxed);
-                self.metrics_panel.toggle();
-            }
-        }
-
-        // Non-macOS: provide keyboard shortcut fallbacks
-        #[cfg(not(target_os = "macos"))]
-        {
-            if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::A)) {
-                self.show_about_dialog = !self.show_about_dialog;
-            }
-            if ctx.input(|i| {
-                i.modifiers.ctrl
-                    && i.modifiers.alt
-                    && i.modifiers.shift
-                    && i.key_pressed(egui::Key::D)
-            }) {
-                self.show_dev_panel = !self.show_dev_panel;
-            }
-        }
-
-        if self.show_about_dialog {
-            self.render_about_dialog(ctx);
-        }
-        if self.show_dev_panel {
-            self.render_dev_panel(ctx);
-        }
-
-        // When the TUI overlay is active, it takes over the entire UI area.
-        // Otherwise, render the normal terminal layout.
-        if self.pane.tui_overlay.is_active() {
-            // Handle input for TUI app BEFORE rendering
-            if let Some(input_data) = self.pane.tui_overlay.handle_input(ctx) {
-                debug!(
-                    "TUI overlay: Sending {} bytes of input to PTY",
-                    input_data.len()
-                );
-                // Send input to PTY
-                if let Some(_handle_id) = self.pane.tui_overlay.pty_handle() {
-                    let pty_manager = &*self.pty_manager;
-                    if let Some(terminal) = &self.pane.terminal {
-                        if let Some(pty_handle) = terminal.pty_handle() {
-                            if let Err(e) = executor::block_on(async {
-                                pty_manager.send_input(pty_handle, &input_data).await
-                            }) {
-                                warn!("Failed to send input to TUI app: {}", e);
-                            }
-                        }
-                    }
-                }
-            }
-
-            if let Some(size) = self.pane.tui_overlay.take_pending_resize() {
-                Self::resize_session(&self.pty_manager, &mut self.pane, size);
-            }
-
-            // Render overlay UI (takes the full root ui)
-            let overlay_closed = self.pane.tui_overlay.render(ctx, ui);
-            if overlay_closed || self.pane.tui_overlay.has_exited() {
-                if overlay_closed && self.pane.pending_block.is_some() {
-                    self.handle_interrupt_command();
-                }
-                self.pane.tui_overlay.stop();
-            }
-        } else {
-            // Main layout with scrollable history and pinned input
-            egui::CentralPanel::default()
-                .frame(
-                    egui::Frame::new()
-                        .fill(self.ui_colors.background)
-                        .inner_margin(egui::Margin::same(2)),
-                )
-                .show(ui, |ui| {
-                    if self.runtime_config.config().session.persistence
-                        && ui.button("Sessions").clicked()
-                    {
-                        self.open_sessions();
-                    }
-                    self.render_panes(ui);
-                });
-
-            // Render context menu if active (only in normal mode)
-            self.render_context_menu(ctx);
-        }
-
-        // Render performance metrics panel if visible
-        if self.metrics_panel.is_visible() {
-            let pty_count = executor::block_on(async { self.pty_manager.active_count().await });
-            let stats = self.state_manager.statistics();
-            self.metrics_panel.render_with_ctx(ctx, stats, pty_count);
-        }
-
-        // Render SSH prompt overlay if active
-        if self.pane.ssh_prompt_overlay.is_active() {
-            let should_close = self.pane.ssh_prompt_overlay.render(ctx);
-
-            if should_close {
-                // Check if user submitted input or cancelled
-                if self.pane.ssh_prompt_overlay.was_cancelled() {
-                    // User cancelled - send Ctrl+C to abort SSH
-                    if let Some(terminal) = &self.pane.terminal {
-                        if let Some(pty_handle) = terminal.pty_handle() {
-                            let pty_manager = &*self.pty_manager;
-                            executor::block_on(async {
-                                let _ = pty_manager.send_input(pty_handle, &[3]).await;
-                                // Ctrl+C
-                            });
-                            info!("SSH prompt cancelled, sent Ctrl+C");
-                        }
-                    }
-                    self.pane.ssh_prompt_overlay.hide();
-                } else if let Some(input) = self.pane.ssh_prompt_overlay.take_input() {
-                    // Send user input to PTY with newline
-                    if let Some(terminal) = &self.pane.terminal {
-                        if let Some(pty_handle) = terminal.pty_handle() {
-                            let pty_manager = &*self.pty_manager;
-                            let input_with_newline = format!("{}\n", input);
-                            if let Err(e) = executor::block_on(async {
-                                pty_manager
-                                    .send_input(pty_handle, input_with_newline.as_bytes())
-                                    .await
-                            }) {
-                                warn!("Failed to send SSH response to PTY: {}", e);
-                            } else {
-                                info!("Sent SSH response to PTY");
-
-                                // After successful authentication response, activate SSH session
-                                // The session will capture the remote prompt from output
-                                if self.pane.ssh_session_command.is_some()
-                                    && !self.pane.ssh_session_active
-                                {
-                                    info!("Activating SSH session after authentication");
-                                    self.pane.ssh_session_active = true;
-                                    self.pane.ssh_prompt_buffer.clear();
-
-                                    // Update status to show we're connected
-                                    if let Some(cmd) = &self.pane.ssh_session_command {
-                                        let host = self.extract_ssh_host(cmd);
-                                        mosaicterm::security_audit::log_ssh_session_start(&host);
-                                        self.set_status_message(Some(format!(
-                                            "🔗 Connected to {}",
-                                            host
-                                        )));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    self.pane.ssh_prompt_overlay.hide();
-                }
-            }
-        }
-
-        // Only repaint when needed to save CPU
-        // Repaint if: command is running, has pending output, user input changed, or overlays active
-        let needs_repaint = self.state_manager.last_command_time().is_some()
-            || (self
-                .pane
-                .terminal
-                .as_ref()
-                .map(|t| t.has_pending_output())
-                .unwrap_or(false))
-            || self.completion_popup.is_visible()
-            || self.pane.tui_overlay.is_active()
-            || self.pane.ssh_prompt_overlay.is_active();
-
-        if needs_repaint {
-            // Repaint immediately for active operations
-            ctx.request_repaint();
-
-            // For TUI overlay or SSH prompt, request very fast repaints (16ms = ~60fps) for smooth updates
-            if self.pane.tui_overlay.is_active() || self.pane.ssh_prompt_overlay.is_active() {
-                ctx.request_repaint_after(std::time::Duration::from_millis(16));
-            }
-        } else {
-            // Check again in 100ms for idle state (efficient polling)
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        }
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    pub(super) fn shutdown(&mut self) {
         info!("MosaicTerm application shutting down");
         self.save_session_layout();
         if let Some(terminal) = self.pane.terminal.take() {
@@ -2176,946 +1116,9 @@ impl eframe::App for MosaicTermApp {
 }
 
 impl MosaicTermApp {
-    /// Update window title with application state
-    fn update_window_title(&self, _frame: &mut eframe::Frame) {
-        // Build dynamic title based on terminal state
-        let title = if self.state_manager.app_state().terminal_ready {
-            let stats = self.state_manager.statistics();
-            let cmd_count = stats.total_commands;
-
-            // Show command count and current directory if available
-            if let Some(session) = self.state_manager.active_session() {
-                let dir_name = session
-                    .working_directory
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("~");
-                format!("MosaicTerm - {} [{} cmds]", dir_name, cmd_count)
-            } else {
-                format!("MosaicTerm - Ready [{} cmds]", cmd_count)
-            }
-        } else {
-            "MosaicTerm - Initializing...".to_string()
-        };
-
-        // Note: eframe 0.24 doesn't have viewport() method on frame.info()
-        // This infrastructure is ready for when the API becomes available
-
-        // Alternative: Try using native window handle if available
-        // This is a workaround that may work on some platforms
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            use std::sync::atomic::{AtomicBool, Ordering};
-            static TITLE_UPDATE_ATTEMPTED: AtomicBool = AtomicBool::new(false);
-
-            // Only attempt once per second to avoid overhead
-            if !TITLE_UPDATE_ATTEMPTED.swap(true, Ordering::Relaxed) {
-                // Store title in a static for potential future use
-                static CURRENT_TITLE: std::sync::Mutex<Option<String>> =
-                    std::sync::Mutex::new(None);
-
-                if let Ok(mut current) = CURRENT_TITLE.lock() {
-                    *current = Some(title.clone());
-                }
-
-                // Reset the flag after a delay
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                    TITLE_UPDATE_ATTEMPTED.store(false, Ordering::Relaxed);
-                });
-            }
-        }
-
-        // Note: As of eframe 0.24, there's no direct API to update window title at runtime.
-        // The title is set once at window creation via ViewportBuilder.
-        // This implementation prepares the infrastructure for when eframe adds support.
-        let _ = title; // Use the variable to avoid unused warning
-    }
-
-    /// Load a system font matching the configured font_family into egui.
-    /// Falls back to egui's built-in monospace if the font isn't found.
-    fn load_fonts(&mut self, ctx: &egui::Context) {
-        let font_family = self.runtime_config.config().ui.font_family.clone();
-        info!("Looking for system font: '{}'", font_family);
-
-        if let Some(font_data) = find_system_font(&font_family) {
-            let size = font_data.len();
-            self.startup_messages.push(format!(
-                "Loaded font '{}' ({:.1} KB)",
-                font_family,
-                size as f64 / 1024.0
-            ));
-
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert(
-                "custom_mono".to_string(),
-                Arc::new(egui::FontData::from_owned(font_data)),
-            );
-            fonts
-                .families
-                .entry(egui::FontFamily::Monospace)
-                .or_default()
-                .insert(0, "custom_mono".to_string());
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .push("custom_mono".to_string());
-
-            ctx.set_fonts(fonts);
-        } else {
-            let msg = format!(
-                "Font '{}' not found on system — using default monospace",
-                font_family
-            );
-            warn!("{}", msg);
-            self.startup_messages.push(msg.clone());
-            send_system_notification("MosaicTerm", &msg);
-        }
-
-        // Collect tool availability info
-        let tools = &self.tool_availability;
-        let mut found = Vec::new();
-        let mut missing = Vec::new();
-        for (name, avail) in [
-            ("fzf", tools.fzf),
-            ("zoxide", tools.zoxide),
-            ("tmux", tools.tmux),
-            ("fd", tools.fd),
-            ("bat", tools.bat),
-            ("eza", tools.eza),
-        ] {
-            if avail {
-                found.push(name);
-            } else {
-                missing.push(name);
-            }
-        }
-        if !found.is_empty() {
-            self.startup_messages
-                .push(format!("Integrations: {}", found.join(", ")));
-        }
-        if !missing.is_empty() {
-            self.startup_messages
-                .push(format!("Not found: {}", missing.join(", ")));
-        }
-
-        let style = &self.runtime_config.config().prompt.style;
-        self.startup_messages
-            .push(format!("Prompt style: {:?}", style));
-    }
-
-    /// Set up visual style for the application
-    fn setup_visual_style(&self, ctx: &egui::Context) {
-        let font_size = self.runtime_config.config().ui.font_size as f32;
-        let mut style = (*ctx.global_style()).clone();
-
-        style.visuals.dark_mode = true;
-        style.visuals.window_fill = self.ui_colors.background;
-        style.visuals.panel_fill = self.ui_colors.background;
-        style.visuals.window_corner_radius = egui::CornerRadius::same(4);
-        style.visuals.window_stroke =
-            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(50, 50, 70));
-
-        style.visuals.selection.bg_fill = self.ui_colors.selection;
-        style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, self.ui_colors.accent);
-
-        style.spacing.item_spacing = egui::vec2(4.0, 2.0);
-        style.spacing.button_padding = egui::vec2(8.0, 3.0);
-        style.spacing.window_margin = egui::Margin::same(4);
-
-        style
-            .text_styles
-            .insert(egui::TextStyle::Body, egui::FontId::monospace(font_size));
-        style.text_styles.insert(
-            egui::TextStyle::Monospace,
-            egui::FontId::monospace(font_size),
-        );
-
-        ctx.set_global_style(style);
-    }
-
-    /// Render the fixed input area at the bottom
-    fn render_fixed_input_area(&mut self, ui: &mut egui::Ui) {
-        let bg = self.ui_colors.background;
-        let block_bg = egui::Color32::from_rgb(
-            bg.r().saturating_add(4),
-            bg.g().saturating_add(4),
-            bg.b().saturating_add(5),
-        );
-        let input_frame = egui::Frame::new()
-            .fill(block_bg)
-            .stroke(egui::Stroke::new(1.0_f32, self.ui_colors.blocks.border))
-            .inner_margin(egui::Margin::symmetric(12, 8))
-            .outer_margin(egui::Margin {
-                left: 4,
-                right: 4,
-                top: 4,
-                bottom: 6,
-            })
-            .corner_radius(egui::CornerRadius::same(4));
-
-        let frame_response = input_frame.show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                // Lay out the prompt as one bounded line and paint it later on
-                // the exact baseline used by the TextEdit.
-                ui.spacing_mut().item_spacing.x = 0.0;
-                let font_size = self.runtime_config.config().ui.font_size as f32;
-                let font = egui::FontId::monospace(font_size);
-                let max_prompt_width = (ui.available_width() * 0.55).max(80.0);
-                let prompt_galley = prompt::layout_bounded_prompt(
-                    ui,
-                    &self.pane.prompt_segments,
-                    self.pane.input_prompt.prompt_text(),
-                    font_size,
-                    &self.ui_colors,
-                    max_prompt_width,
-                );
-                let prompt_width = prompt_galley.size().x;
-                let (prompt_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(prompt_width, 1.0), egui::Sense::hover());
-                ui.spacing_mut().item_spacing.x = 4.0;
-
-                let old_input = self.pane.input_prompt.current_input().to_string();
-                let mut current_input = old_input.clone();
-
-                let tab_pressed = ui.input(|i| i.key_pressed(egui::Key::Tab));
-                let escape_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                let up_pressed = ui.input(|i| i.key_pressed(egui::Key::ArrowUp));
-                let down_pressed = ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
-                let right_pressed = ui.input(|i| i.key_pressed(egui::Key::ArrowRight));
-
-                // Render the TextEdit with no visible frame/border
-                let input_output = ui
-                    .scope(|ui| {
-                        let bg = self.ui_colors.background;
-                        let vis = ui.visuals_mut();
-                        vis.extreme_bg_color = bg;
-                        vis.widgets.inactive.bg_fill = bg;
-                        vis.widgets.active.bg_fill = bg;
-                        vis.widgets.hovered.bg_fill = bg;
-                        vis.widgets.noninteractive.bg_fill = bg;
-                        vis.widgets.inactive.bg_stroke = egui::Stroke::NONE;
-                        vis.widgets.active.bg_stroke = egui::Stroke::NONE;
-                        vis.widgets.hovered.bg_stroke = egui::Stroke::NONE;
-                        vis.widgets.noninteractive.bg_stroke = egui::Stroke::NONE;
-                        // Keep the same selection colors as output blocks so
-                        // selected prompt text stays readable.
-
-                        egui::TextEdit::singleline(&mut current_input)
-                            .return_key(None)
-                            .font(font.clone())
-                            .text_color_opt(Some(self.ui_colors.input.text))
-                            .desired_width(f32::INFINITY)
-                            .frame(egui::Frame::NONE)
-                            .margin(egui::Vec2::new(2.0, 3.0))
-                            .lock_focus(true)
-                            .show(ui)
-                    })
-                    .inner;
-                let input_response = input_output.response.response.clone();
-
-                // Store input rect for positioning completion popup
-                let input_rect = input_response.rect;
-
-                // Paint the prompt on the same baseline as the input text.
-                let prompt_y = input_output.galley_pos.y;
-                ui.painter().galley(
-                    egui::pos2(prompt_rect.left(), prompt_y),
-                    prompt_galley,
-                    egui::Color32::WHITE,
-                );
-
-                // Render ghost completion text (dimmed, after the current input)
-                // using the same font and baseline as the input text.
-                if let Some(ghost) = &self.ghost_completion {
-                    if ghost.len() > current_input.len() {
-                        let ghost_suffix = &ghost[current_input.len()..];
-                        let end_cursor = input_output
-                            .galley
-                            .pos_from_cursor(egui::text::CCursor::end_of_str(&current_input));
-                        let ghost_pos = egui::pos2(
-                            input_output.galley_pos.x + end_cursor.min.x,
-                            input_output.galley_pos.y,
-                        );
-                        let ghost_color = egui::Color32::from_rgb(95, 100, 120);
-                        let ghost_galley = ui.painter().layout_no_wrap(
-                            ghost_suffix.to_string(),
-                            font.clone(),
-                            ghost_color,
-                        );
-                        ui.painter().with_clip_rect(input_rect.expand(2.0)).galley(
-                            ghost_pos,
-                            ghost_galley,
-                            ghost_color,
-                        );
-                    }
-                }
-
-                if std::mem::take(&mut self.pane_focus_requested) {
-                    input_response.request_focus();
-                }
-
-                // Focus management: the input should have focus unless the
-                // user is selecting text in an output block.
-                //
-                // When the user clicks output text, that TextEdit gets focus
-                // and the selection persists so they can Cmd/Ctrl+C.  Focus
-                // returns to the input only when the user:
-                //   - clicks on the input area (egui handles this naturally)
-                //   - presses Escape
-                //   - starts typing (any printable character)
-                //   - nothing at all has focus (startup / after overlay close)
-                if !self.history_search_active
-                    && !self.pane.ssh_prompt_overlay.is_active()
-                    && !input_response.has_focus()
-                {
-                    let nothing_focused = ui.ctx().memory(|mem| mem.focused().is_none());
-                    let explicit_return = ui.input(|i| {
-                        i.key_pressed(egui::Key::Escape)
-                            || i.events.iter().any(|e| matches!(e, egui::Event::Text(_)))
-                    });
-                    if nothing_focused || explicit_return {
-                        input_response.request_focus();
-                    }
-                }
-
-                // Check if input changed (for filtering)
-                let input_changed = old_input != current_input;
-
-                // Update the input prompt with the current input (but avoid resetting if completion was just applied)
-                if !self.state_manager.completion_just_applied() {
-                    self.pane.input_prompt.set_input(current_input.clone());
-                } else {
-                    // Completion was just applied, force cursor to end
-                    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), input_response.id)
-                    {
-                        let ccursor = egui::text::CCursor::new(current_input.len());
-                        state
-                            .cursor
-                            .set_char_range(Some(egui::text::CCursorRange::one(ccursor)));
-                        state.store(ui.ctx(), input_response.id);
-                    }
-                    self.state_manager.set_completion_just_applied(false);
-                }
-
-                // Skip keyboard handling if history search is active
-                if !self.history_search_active {
-                    // Handle keys based on popup state
-                    if self.completion_popup.is_visible() {
-                        // Popup is open - Tab/arrows navigate, Enter selects, Escape closes
-                        if tab_pressed || down_pressed {
-                            self.completion_popup.select_next();
-                        } else if up_pressed {
-                            self.completion_popup.select_previous();
-                        } else if escape_pressed {
-                            self.completion_popup.hide();
-                        } else if input_changed {
-                            // Update completions when typing
-                            let working_dir = self
-                                .pane
-                                .terminal
-                                .as_ref()
-                                .map(|t| t.get_working_directory().to_path_buf())
-                                .unwrap_or_else(|| {
-                                    std::env::current_dir()
-                                        .unwrap_or_else(|_| std::path::PathBuf::from("/"))
-                                });
-                            if let Ok(result) = self
-                                .completion_provider
-                                .get_completions(&current_input, &working_dir)
-                            {
-                                if !result.is_empty() {
-                                    let popup_pos =
-                                        egui::pos2(input_rect.left(), input_rect.bottom() + 5.0);
-                                    self.completion_popup.show(result, popup_pos);
-                                } else {
-                                    self.completion_popup.hide();
-                                }
-                            }
-                        }
-                    } else {
-                        // Popup is closed
-                        // Accept ghost completion with Tab or Right arrow (only at end of input)
-                        let cursor_at_end = if let Some(state) =
-                            egui::TextEdit::load_state(ui.ctx(), input_response.id)
-                        {
-                            state
-                                .cursor
-                                .char_range()
-                                .map(|r| {
-                                    r.primary.index >= egui::text::CharIndex(current_input.len())
-                                })
-                                .unwrap_or(true)
-                        } else {
-                            true
-                        };
-
-                        let accept_ghost = self.ghost_completion.is_some()
-                            && (tab_pressed || (right_pressed && cursor_at_end));
-
-                        if accept_ghost {
-                            if let Some(ghost) = self.ghost_completion.take() {
-                                self.pane.input_prompt.set_input(ghost);
-                                self.state_manager.set_completion_just_applied(true);
-                            }
-                        } else if tab_pressed {
-                            self.handle_tab_completion(&current_input, input_rect);
-                        } else if up_pressed {
-                            self.pane.input_prompt.navigate_history_previous();
-                            self.ghost_completion = None;
-                        } else if down_pressed {
-                            self.pane.input_prompt.navigate_history_next();
-                            self.ghost_completion = None;
-                        } else if escape_pressed {
-                            self.ghost_completion = None;
-                        }
-
-                        if input_changed {
-                            if current_input.is_empty() {
-                                self.ghost_completion = None;
-                            } else {
-                                self.ghost_completion =
-                                    self.compute_ghost_completion(&current_input);
-                            }
-                        }
-                    }
-
-                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let plain_input = ui.input(|i| i.modifiers.alt);
-                    if input_response.has_focus() && enter {
-                        if plain_input && self.pane.pending_block.is_some() {
-                            match executor::block_on(self.send_plain_input(&current_input)) {
-                                Ok(()) => {
-                                    self.pane.input_prompt.clear_input();
-                                    self.ghost_completion = None;
-                                }
-                                Err(error) => {
-                                    self.set_status_message(Some(self.user_friendly_error(&error)))
-                                }
-                            }
-                        } else if self.completion_popup.is_visible() {
-                            // Select completion
-                            let selected_text = self
-                                .completion_popup
-                                .get_selected_item()
-                                .map(|item| item.text.clone());
-                            if let Some(text) = selected_text {
-                                self.apply_completion(&text);
-                                self.state_manager.set_completion_just_applied(true);
-                                // Flag for cursor positioning
-                            }
-                            self.completion_popup.hide();
-                        } else if !current_input.trim().is_empty() && self.can_submit_command() {
-                            let command = current_input.clone();
-                            match executor::block_on(self.handle_command_input(command.clone())) {
-                                Ok(()) => {
-                                    self.pane.input_prompt.add_to_history(command);
-                                    self.pane.input_prompt.clear_input();
-                                    self.ghost_completion = None;
-                                }
-                                Err(error) => {
-                                    self.set_status_message(Some(self.user_friendly_error(&error)))
-                                }
-                            }
-                        }
-                    }
-                }
-
-                (input_response, input_rect)
-            })
-        });
-
-        // Highlight the prompt block when the input is focused.
-        let input_focused = frame_response.inner.inner.0.has_focus();
-        let input_rect = frame_response.inner.inner.1;
-        if input_focused {
-            let rect = frame_response.response.rect;
-            let focus_color = self.ui_colors.input.focused_border;
-            ui.painter().rect_stroke(
-                rect,
-                egui::CornerRadius::same(4),
-                egui::Stroke::new(1.5_f32, focus_color),
-                egui::StrokeKind::Inside,
-            );
-            let stripe = egui::Rect::from_min_max(
-                egui::pos2(rect.left(), rect.top()),
-                egui::pos2(rect.left() + 2.5, rect.bottom()),
-            );
-            ui.painter().rect_filled(
-                stripe,
-                egui::CornerRadius {
-                    nw: 4,
-                    sw: 4,
-                    ne: 0,
-                    se: 0,
-                },
-                focus_color,
-            );
-        }
-
-        // Render completion popup if visible (outside the input frame)
-        if self.completion_popup.is_visible() {
-            if let Some(selected_text) = self.completion_popup.render(ui.ctx(), input_rect) {
-                // Apply the selected completion
-                self.apply_completion(&selected_text);
-                self.state_manager.set_completion_just_applied(true); // Flag for cursor positioning
-                self.completion_popup.hide();
-            }
-        }
-
-        // Render history search popup if active
-        if self.history_search_active {
-            self.render_history_search_popup(ui.ctx(), input_rect);
-        }
-    }
-
-    /// Compute a ghost completion suggestion for the current input.
-    /// Returns the full suggested text (including what's already typed).
-    fn compute_ghost_completion(&mut self, input: &str) -> Option<String> {
-        if self.is_persistent_remote() {
-            return None;
-        }
-
-        if input.is_empty() {
-            return None;
-        }
-
-        let working_dir = self
-            .pane
-            .terminal
-            .as_ref()
-            .map(|t| t.get_working_directory().to_path_buf())
-            .unwrap_or_else(|| {
-                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"))
-            });
-
-        if let Ok(result) = self
-            .completion_provider
-            .get_completions(input, &working_dir)
-        {
-            if let Some(first) = result.suggestions.first() {
-                let parts: Vec<&str> = input.rsplitn(2, char::is_whitespace).collect();
-                if parts.len() == 2 {
-                    let prefix = parts[1];
-                    let suggested = format!("{} {}", prefix, first.text);
-                    if suggested != input && suggested.starts_with(input) {
-                        return Some(suggested);
-                    }
-                } else if first.text.starts_with(input) && first.text != input {
-                    return Some(first.text.clone());
-                }
-            }
-        }
-        None
-    }
-
-    /// Handle tab key press for completions
-    fn handle_tab_completion(&mut self, input: &str, input_rect: egui::Rect) {
-        if self.is_persistent_remote() {
-            return;
-        }
-
-        let now = std::time::Instant::now();
-
-        // Check if this is a double-tab (within 500ms)
-        let is_double_tab = self
-            .state_manager
-            .last_tab_press()
-            .map(|last| now.duration_since(last).as_millis() < 500)
-            .unwrap_or(false);
-
-        debug!(
-            "Tab pressed! Input: '{}', Double-tab: {}",
-            input, is_double_tab
-        );
-
-        self.state_manager.set_last_tab_press(Some(now));
-
-        // Show completions on double-tab
-        if is_double_tab {
-            let working_dir = self
-                .pane
-                .terminal
-                .as_ref()
-                .map(|t| t.get_working_directory().to_path_buf())
-                .unwrap_or_else(|| {
-                    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"))
-                });
-
-            debug!("Getting completions for '{}' in {:?}", input, working_dir);
-
-            // Get completions
-            if let Ok(result) = self
-                .completion_provider
-                .get_completions(input, &working_dir)
-            {
-                debug!("Got {} completions", result.len());
-                if result.len() == 1 {
-                    // Only one match - auto-complete it
-                    let completion = &result.suggestions[0];
-                    self.apply_completion(&completion.text);
-                    self.state_manager.set_completion_just_applied(true);
-                    debug!("Auto-completed single match: {}", completion.text);
-                } else if !result.is_empty() {
-                    // Multiple matches - show popup
-                    let popup_pos = egui::pos2(input_rect.left(), input_rect.bottom() + 5.0);
-                    self.completion_popup.show(result, popup_pos);
-                    debug!("Showing completion popup at {:?}", popup_pos);
-                } else {
-                    debug!("No completions found");
-                }
-            } else {
-                warn!("Failed to get completions");
-            }
-        }
-        // First tab does nothing - wait for double-tab
-    }
-
-    /// Apply a completion to the input
-    fn apply_completion(&mut self, completion: &str) {
-        let current_input = self.pane.input_prompt.current_input();
-        let parts: Vec<&str> = current_input.split_whitespace().collect();
-
-        let new_input = if parts.len() <= 1 {
-            // Completing command - add space after
-            format!("{} ", completion)
-        } else {
-            // Completing argument (path) - append to existing path
-            let last_part = parts.last().unwrap_or(&"");
-
-            // Find where the last path component starts
-            // Handle cases like "cd Desktop/Do" -> "cd Desktop/Documents/"
-            let last_slash_pos = last_part.rfind('/');
-            let prefix = if let Some(pos) = last_slash_pos {
-                &last_part[..=pos]
-            } else {
-                ""
-            };
-
-            // Build the new last part by combining prefix and completion
-            let new_last_part = if prefix.is_empty() {
-                completion.to_string()
-            } else {
-                format!("{}{}", prefix, completion)
-            };
-
-            // Replace the last part with the completed version
-            let mut new_parts = parts[..parts.len() - 1].to_vec();
-            new_parts.push(&new_last_part);
-
-            // Don't add space after directories to allow continuing to tab through subdirs
-            new_parts.join(" ")
-        };
-
-        self.pane.input_prompt.set_input(new_input);
-    }
-
-    /// Render the history search popup (Ctrl+R)
-    fn render_history_search_popup(&mut self, ctx: &egui::Context, input_rect: egui::Rect) {
-        const MAX_VISIBLE_RESULTS: usize = 200;
-
-        let search_id = egui::Id::unique("history_search_input");
-        let opened_this_frame = self.history_search_needs_focus;
-        if self.history_search_needs_focus {
-            ctx.memory_mut(|mem| mem.request_focus(search_id));
-            self.history_search_needs_focus = false;
-            self.state_manager.set_history_search_selected(0);
-        }
-
-        // Center the popup above the prompt block and keep it on-screen.
-        let screen = ctx.content_rect();
-        let panel_width = input_rect
-            .width()
-            .max(600.0)
-            .min((screen.width() - 24.0).max(320.0));
-        let panel_height = 420.0_f32.min((screen.height() - 120.0).max(240.0));
-        let popup_x = (input_rect.center().x - panel_width / 2.0).clamp(
-            screen.left() + 12.0,
-            (screen.right() - panel_width - 12.0).max(screen.left() + 12.0),
-        );
-        let popup_y = (input_rect.top() - panel_height - 12.0).max(screen.top() + 12.0);
-        let content_width = panel_width - 24.0;
-        let content_height = panel_height - 24.0;
-        let panel_bg = egui::Color32::from_rgb(
-            self.ui_colors.background.r().saturating_add(12),
-            self.ui_colors.background.g().saturating_add(12),
-            self.ui_colors.background.b().saturating_add(16),
-        );
-        let row_alt = egui::Color32::from_rgb(
-            self.ui_colors.background.r().saturating_add(6),
-            self.ui_colors.background.g().saturating_add(6),
-            self.ui_colors.background.b().saturating_add(9),
-        );
-        let selected_fill = egui::Color32::from_rgb(
-            self.ui_colors.accent.r().saturating_sub(30),
-            self.ui_colors.accent.g().saturating_sub(30),
-            self.ui_colors.accent.b().saturating_sub(10),
-        );
-
-        let mut selected_command: Option<String> = None;
-        let mut close_popup = false;
-        let mut scroll_to_selected = opened_this_frame;
-
-        egui::Area::new(egui::Id::unique("history_search"))
-            .fixed_pos(egui::pos2(popup_x, popup_y))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(panel_bg)
-                    .stroke(egui::Stroke::new(1.5_f32, self.ui_colors.accent))
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(12))
-                    .shadow(egui::Shadow {
-                        offset: [0, 6],
-                        blur: 20,
-                        spread: 0,
-                        color: egui::Color32::from_black_alpha(120),
-                    })
-                    .show(ui, |ui| {
-                        ui.set_width(content_width);
-                        ui.set_height(content_height);
-
-                        ui.vertical(|ui| {
-                            // Title
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("History Search")
-                                        .font(egui::FontId::proportional(16.0))
-                                        .color(self.ui_colors.status_bar.path)
-                                        .strong(),
-                                );
-                                ui.label(
-                                    egui::RichText::new("Ctrl+R")
-                                        .font(egui::FontId::monospace(10.0))
-                                        .color(self.ui_colors.blocks.timestamp),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            egui::RichText::new(
-                                                "Up/Down: navigate   Enter: select   Esc: close",
-                                            )
-                                            .font(egui::FontId::proportional(10.5))
-                                            .color(self.ui_colors.blocks.timestamp),
-                                        );
-                                    },
-                                );
-                            });
-
-                            ui.add_space(6.0);
-                            ui.separator();
-                            ui.add_space(8.0);
-
-                            // Search input
-                            let previous_query = self.history_search_query.clone();
-                            let search_response = ui.add(
-                                egui::TextEdit::singleline(&mut self.history_search_query)
-                                    .hint_text("Type to search history...")
-                                    .font(egui::FontId::monospace(13.5))
-                                    .text_color(self.ui_colors.input.text)
-                                    .desired_width(f32::INFINITY)
-                                    .margin(egui::Vec2::new(8.0, 6.0))
-                                    .id(search_id),
-                            );
-
-                            let search_has_focus = search_response.has_focus()
-                                || ui.memory(|mem| mem.focused() == Some(search_id));
-                            if !search_has_focus {
-                                ctx.memory_mut(|mem| mem.request_focus(search_id));
-                                search_response.request_focus();
-                            }
-
-                            // Fallback text capture if the field somehow lacks focus.
-                            if !search_has_focus {
-                                let mut text_to_add = String::new();
-                                ctx.input(|i| {
-                                    for event in &i.events {
-                                        if let egui::Event::Text(text) = event {
-                                            text_to_add.push_str(text);
-                                        }
-                                    }
-                                });
-                                if !text_to_add.is_empty() {
-                                    self.history_search_query.push_str(&text_to_add);
-                                }
-                            }
-
-                            if self.history_search_query != previous_query {
-                                self.state_manager.set_history_search_selected(0);
-                                scroll_to_selected = true;
-                            }
-
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(8.0);
-
-                            // Search results - use fzf if available for better fuzzy matching
-                            let results = if !self.history_search_query.is_empty() {
-                                let history_entries: Vec<String> = self
-                                    .history_manager
-                                    .entries()
-                                    .iter()
-                                    .rev()
-                                    .cloned()
-                                    .collect();
-                                self.completion_provider.fzf_filter_history(
-                                    &history_entries,
-                                    &self.history_search_query,
-                                )
-                            } else {
-                                self.history_manager.search(&self.history_search_query)
-                            };
-
-                            let visible_len = results.len().min(MAX_VISIBLE_RESULTS);
-                            let mut selected_idx = self.state_manager.get_history_search_selected();
-                            if visible_len == 0 {
-                                selected_idx = 0;
-                            } else if selected_idx >= visible_len {
-                                selected_idx = visible_len - 1;
-                                self.state_manager.set_history_search_selected(selected_idx);
-                            }
-
-                            // Handle keyboard navigation while the search field is focused.
-                            let search_has_focus =
-                                ui.memory(|mem| mem.focused() == Some(search_id));
-                            if search_has_focus || search_response.has_focus() {
-                                if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-                                    if visible_len > 0 {
-                                        let new_selected = (selected_idx + 1).min(visible_len - 1);
-                                        if new_selected != selected_idx {
-                                            selected_idx = new_selected;
-                                            self.state_manager
-                                                .set_history_search_selected(selected_idx);
-                                            scroll_to_selected = true;
-                                        }
-                                    }
-                                    ctx.input_mut(|i| i.events.clear());
-                                    ctx.request_repaint();
-                                } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-                                    if visible_len > 0 {
-                                        let new_selected = selected_idx.saturating_sub(1);
-                                        if new_selected != selected_idx {
-                                            selected_idx = new_selected;
-                                            self.state_manager
-                                                .set_history_search_selected(selected_idx);
-                                            scroll_to_selected = true;
-                                        }
-                                    }
-                                    ctx.input_mut(|i| i.events.clear());
-                                    ctx.request_repaint();
-                                } else if ctx.input(|i| i.key_pressed(egui::Key::Enter))
-                                    && visible_len > 0
-                                {
-                                    if let Some(command) = results.get(selected_idx) {
-                                        selected_command = Some(command.clone());
-                                        close_popup = true;
-                                    }
-                                    ctx.input_mut(|i| i.events.clear());
-                                }
-                            }
-
-                            let results_height = (content_height - 132.0).max(120.0);
-                            egui::ScrollArea::vertical()
-                                .max_height(results_height)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    if results.is_empty() {
-                                        ui.add_space(12.0);
-                                        ui.label(
-                                            egui::RichText::new("No matching commands found")
-                                                .color(self.ui_colors.blocks.timestamp)
-                                                .italics(),
-                                        );
-                                    } else {
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "{} commands found",
-                                                results.len()
-                                            ))
-                                            .font(egui::FontId::proportional(10.5))
-                                            .color(self.ui_colors.blocks.timestamp),
-                                        );
-                                        ui.add_space(4.0);
-
-                                        for (idx, command) in
-                                            results.iter().enumerate().take(MAX_VISIBLE_RESULTS)
-                                        {
-                                            let is_selected = idx == selected_idx;
-                                            let response = ui.add(
-                                                egui::Button::new(
-                                                    egui::RichText::new(command)
-                                                        .font(egui::FontId::monospace(12.5))
-                                                        .color(if is_selected {
-                                                            egui::Color32::WHITE
-                                                        } else {
-                                                            self.ui_colors.blocks.output_text
-                                                        }),
-                                                )
-                                                .fill(if is_selected {
-                                                    selected_fill
-                                                } else if idx % 2 == 0 {
-                                                    row_alt
-                                                } else {
-                                                    panel_bg
-                                                })
-                                                .stroke(if is_selected {
-                                                    egui::Stroke::new(
-                                                        1.0_f32,
-                                                        self.ui_colors.accent,
-                                                    )
-                                                } else {
-                                                    egui::Stroke::NONE
-                                                })
-                                                .corner_radius(egui::CornerRadius::same(4))
-                                                .min_size(egui::vec2(ui.available_width(), 28.0)),
-                                            );
-
-                                            if is_selected && scroll_to_selected {
-                                                ui.scroll_to_rect(
-                                                    response.rect,
-                                                    Some(egui::Align::Center),
-                                                );
-                                            }
-
-                                            if response.clicked() {
-                                                selected_command = Some(command.clone());
-                                                close_popup = true;
-                                            }
-
-                                            if response.hovered() && !is_selected {
-                                                self.state_manager.set_history_search_selected(idx);
-                                            }
-                                        }
-                                    }
-                                });
-                        });
-                    });
-            });
-
-        if let Some(command) = selected_command {
-            self.pane.input_prompt.set_input(command);
-            self.history_search_active = false;
-            self.state_manager.set_history_search_selected(0);
-            self.pane_focus_requested = true;
-        } else if close_popup {
-            self.history_search_active = false;
-            self.state_manager.set_history_search_selected(0);
-            self.pane_focus_requested = true;
-        }
-
-        // Handle Escape to close
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.history_search_active = false;
-            self.state_manager.set_history_search_selected(0);
-            self.pane_focus_requested = true;
-        }
-    }
-
     fn activate_pane(&mut self, id: &str) {
         let previous = self.pane_tree.active_id().to_string();
-        if id != previous {
+        if id != previous && self.pane_tree.find_pane(id).is_some() {
             self.pane_tree.set_active(id);
             self.switch_pane_session(&previous);
         }
@@ -3140,9 +1143,7 @@ impl MosaicTermApp {
         }
         self.update_prompt();
         self.pane_focus_requested = true;
-        self.ghost_completion = None;
-        self.completion_popup.hide();
-        self.history_search_active = false;
+        self.close_input_popups();
         self.block_menu = None;
     }
 
@@ -3166,6 +1167,22 @@ impl MosaicTermApp {
         }
     }
 
+    fn pane_session(&self, pane_id: &str) -> Option<&PaneSession> {
+        if self.pane_tree.active_id() == pane_id {
+            Some(&self.pane)
+        } else {
+            self.pane_tree.find_pane(pane_id).map(|pane| &pane.session)
+        }
+    }
+
+    fn set_pane_viewport(&mut self, pane_id: &str, viewport: [f32; 2]) {
+        if self.pane_tree.active_id() == pane_id {
+            self.pane.viewport = viewport;
+        } else if let Some(pane) = self.pane_tree.find_pane_mut(pane_id) {
+            pane.session.viewport = viewport;
+        }
+    }
+
     fn resize_pane(&mut self, pane_id: &str, size: (u16, u16)) {
         let session = if self.pane_tree.active_id() == pane_id {
             &mut self.pane
@@ -3174,424 +1191,9 @@ impl MosaicTermApp {
         } else {
             return;
         };
-        if !session.tui_overlay.is_active() {
+        if !session.tui_overlay.is_active() || session.tui_overlay.has_exited() {
             Self::resize_session(&self.pty_manager, session, size);
         }
-    }
-
-    fn render_panes(&mut self, ui: &mut egui::Ui) {
-        let panes = self.pane_tree.layout(ui.available_rect_before_wrap());
-        if ui.input(|i| i.pointer.any_pressed()) {
-            if let Some((id, _)) = panes
-                .iter()
-                .find(|(_, rect)| ui.rect_contains_pointer(*rect))
-            {
-                self.activate_pane(id);
-            }
-        }
-
-        const INPUT_HEIGHT: f32 = 60.0;
-        const STATUS_HEIGHT: f32 = 20.0;
-        let font = egui::FontId::monospace(self.runtime_config.config().ui.font_size as f32);
-        let (cell_width, cell_height) =
-            ui.fonts_mut(|fonts| (fonts.glyph_width(&font, 'M'), fonts.row_height(&font)));
-        for (id, rect) in panes {
-            let rows = ((rect.height() - INPUT_HEIGHT - STATUS_HEIGHT) / cell_height)
-                .floor()
-                .max(1.0) as u16;
-            let cols = (rect.width() / cell_width).floor().max(1.0) as u16;
-            self.resize_pane(&id, (rows, cols));
-            let active = id == self.pane_tree.active_id();
-            let mut child = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt(&id)
-                    .max_rect(rect)
-                    .layout(egui::Layout::bottom_up(egui::Align::LEFT)),
-            );
-            child.set_clip_rect(rect.intersect(ui.clip_rect()));
-            if self.pane_tree.pane_count() > 1 {
-                let color = if active {
-                    self.ui_colors.accent
-                } else {
-                    self.ui_colors.status_bar.background
-                };
-                ui.painter().rect_stroke(
-                    rect,
-                    0.0,
-                    egui::Stroke::new(1.0, color),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            child.allocate_ui_with_layout(
-                egui::vec2(rect.width(), INPUT_HEIGHT.min(rect.height())),
-                egui::Layout::left_to_right(egui::Align::LEFT),
-                |ui| {
-                    if active {
-                        self.render_fixed_input_area(ui);
-                    } else if let Some(pane) = self.pane_tree.find_pane(&id) {
-                        let font_size = self.runtime_config.config().ui.font_size as f32;
-                        prompt::render_bounded_prompt(
-                            ui,
-                            &pane.session.prompt_segments,
-                            pane.session.input_prompt.prompt_text(),
-                            font_size,
-                            &self.ui_colors,
-                        );
-                        let draft = pane.session.input_prompt.current_input();
-                        if !draft.is_empty() {
-                            ui.add(egui::Label::new(draft).truncate());
-                        }
-                    }
-                },
-            );
-            child.allocate_ui_with_layout(
-                egui::vec2(rect.width(), (rect.height() - INPUT_HEIGHT).max(0.0)),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| self.render_command_history_area(ui, &id, active),
-            );
-        }
-    }
-
-    /// Render the command history area above the input
-    fn render_command_history_area(&mut self, ui: &mut egui::Ui, pane_id: &str, active: bool) {
-        let pane = self.pane_tree.find_pane(pane_id).expect("rendered pane");
-        let session = self
-            .state_manager
-            .get_session(&pane.session_id)
-            .expect("pane session");
-        let command_history = &session.command_history;
-        let status = if active { &self.pane } else { &pane.session };
-        let colors = self.ui_colors.clone();
-
-        ui.vertical(|ui| {
-            let status_frame = egui::Frame::new()
-                .fill(colors.status_bar.background)
-                .inner_margin(egui::Margin::symmetric(6, 2));
-
-            status_frame.show(ui, |ui| {
-                ui.set_height(16.0);
-                ui.horizontal(|ui| {
-                    let (status_text, status_color) = match status.status_message.as_deref() {
-                        Some(msg) => (msg, colors.status_bar.ssh_indicator),
-                        None if status.initializing || status.awaiting_shell_prompt() => {
-                            ("Starting shell…", colors.status_bar.text)
-                        }
-                        None if status.terminal.is_none() => {
-                            ("Shell closed", colors.status_bar.text)
-                        }
-                        None if status.pending_block.is_some() => {
-                            ("Running", colors.status_bar.text)
-                        }
-                        None => ("Ready", colors.status_bar.text),
-                    };
-                    let response = ui.label(
-                        egui::RichText::new(status_text)
-                            .font(egui::FontId::monospace(11.0))
-                            .color(status_color),
-                    );
-
-                    if status.pending_block.is_some() {
-                        response.on_hover_text("Alt+Enter sends input to the running program");
-                    }
-
-                    if let Some((label, message)) = status.program_statuses.display() {
-                        let response = ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(label).monospace().color(colors.accent),
-                            )
-                            .truncate(),
-                        );
-                        if let Some(message) = message {
-                            response.on_hover_text(message);
-                        }
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let history_len = command_history.len();
-                        if history_len > 0 {
-                            ui.label(
-                                egui::RichText::new(format!("{} cmds", history_len))
-                                    .font(egui::FontId::monospace(11.0))
-                                    .color(colors.status_bar.text),
-                            );
-                        }
-                    });
-                });
-            });
-
-            // If the user scrolls up while a command is running, stop
-            // following the bottom so they can read history undisturbed.
-            if active
-                && self.scroll_history_to_bottom
-                && ui.input(|i| i.smooth_scroll_delta.y > 0.0)
-            {
-                self.scroll_history_to_bottom = false;
-            }
-
-            // Scrollable command history - commands from newest to oldest (bottom to top)
-            egui::ScrollArea::vertical()
-                .auto_shrink([false; 2])
-                .stick_to_bottom(true)
-                .scroll_source(
-                    egui::scroll_area::ScrollSource::SCROLL_BAR
-                        | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
-                )
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        // Commands appear in execution order: oldest at top, newest at bottom
-                        for block in command_history {
-                            if let Some(menu) =
-                                Self::render_single_command_block_static(ui, block, &colors)
-                            {
-                                if active {
-                                    self.block_menu = Some(menu);
-                                    self.context_menu_just_opened = true;
-                                }
-                            }
-                        }
-
-                        if active && self.scroll_history_to_bottom {
-                            ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
-                            // Keep following while the command is running so
-                            // growing output stays in view; release once the
-                            // completed block has been scrolled into view.
-                            if self.pane.pending_block.is_none() {
-                                self.scroll_history_to_bottom = false;
-                            }
-                        }
-
-                        if command_history.is_empty() {
-                            ui.add_space(40.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    egui::RichText::new("MosaicTerm")
-                                        .font(egui::FontId::proportional(28.0))
-                                        .color(colors.accent)
-                                        .strong(),
-                                );
-                                ui.add_space(6.0);
-                                ui.label(
-                                    egui::RichText::new("Type a command below to get started")
-                                        .font(egui::FontId::proportional(14.0))
-                                        .color(colors.status_bar.text),
-                                );
-                                ui.add_space(20.0);
-                                let hint_color = egui::Color32::from_rgb(100, 100, 120);
-                                for hint in &[
-                                    "Tab         Auto-complete commands and paths",
-                                    "Up/Down     Navigate command history",
-                                    "Ctrl+R      Search history",
-                                    "Ctrl+L      Clear screen",
-                                    "Ctrl+Q      Quit",
-                                ] {
-                                    ui.label(
-                                        egui::RichText::new(*hint)
-                                            .font(egui::FontId::monospace(12.0))
-                                            .color(hint_color),
-                                    );
-                                }
-                            });
-                        }
-                    });
-                });
-        });
-    }
-
-    /// Render a single command block (static version to avoid borrow checker issues)
-    fn render_single_command_block_static(
-        ui: &mut egui::Ui,
-        block: &CommandBlock,
-        colors: &mosaicterm::ui::UiColors,
-    ) -> Option<BlockMenu> {
-        let right_click = ui.input(|input| {
-            input
-                .pointer
-                .button_pressed(egui::PointerButton::Secondary)
-                .then(|| input.pointer.interact_pos())
-                .flatten()
-        });
-        let mut selected_output = None;
-        let accent_color = match block.status {
-            ExecutionStatus::Running => colors.blocks.status_running,
-            ExecutionStatus::Failed => colors.blocks.status_failed,
-            ExecutionStatus::Completed => colors.blocks.status_completed,
-            ExecutionStatus::Cancelled => colors.blocks.status_cancelled,
-            ExecutionStatus::Pending => colors.blocks.border,
-            ExecutionStatus::TuiMode => colors.blocks.status_tui,
-        };
-
-        let is_compact = block.output.is_empty();
-
-        // Base block: very subtle background lift from main bg
-        let block_bg = egui::Color32::from_rgb(
-            colors.background.r().saturating_add(4),
-            colors.background.g().saturating_add(4),
-            colors.background.b().saturating_add(5),
-        );
-
-        let block_frame = egui::Frame::new()
-            .fill(block_bg)
-            .inner_margin(if is_compact {
-                egui::Margin::symmetric(12, 4)
-            } else {
-                egui::Margin::symmetric(12, 6)
-            })
-            .outer_margin(egui::Margin {
-                left: 4,
-                right: 4,
-                top: 1,
-                bottom: 1,
-            })
-            .corner_radius(egui::CornerRadius::same(4));
-
-        // Reserve a shape slot BEFORE the block content for hover background.
-        // This ensures the hover fill is drawn BEHIND the text.
-        let hover_bg_idx = ui.painter().add(egui::Shape::Noop);
-
-        let frame_response = block_frame.show(ui, |ui| {
-            ui.vertical(|ui| {
-                let header_size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
-                ui.allocate_ui_with_layout(
-                    header_size,
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        ui.label(
-                            egui::RichText::new(block.timestamp.format("%H:%M:%S").to_string())
-                                .font(egui::FontId::monospace(10.0))
-                                .color(colors.blocks.timestamp),
-                        );
-
-                        let status_text = match block.status {
-                            ExecutionStatus::Running => "running",
-                            ExecutionStatus::Completed => "ok",
-                            ExecutionStatus::Failed => "fail",
-                            ExecutionStatus::Cancelled => "cancel",
-                            ExecutionStatus::Pending => "...",
-                            ExecutionStatus::TuiMode => "tui",
-                        };
-                        let status_color = if block.status == ExecutionStatus::Pending {
-                            colors.blocks.status_pending
-                        } else {
-                            accent_color
-                        };
-                        ui.label(
-                            egui::RichText::new(status_text)
-                                .font(egui::FontId::monospace(10.0))
-                                .color(status_color),
-                        );
-
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&block.command)
-                                        .font(egui::FontId::monospace(12.5))
-                                        .color(colors.blocks.command_text)
-                                        .strong(),
-                                )
-                                .truncate(),
-                            );
-                        });
-                    },
-                );
-
-                if !block.output.is_empty() {
-                    ui.add_space(3.0);
-
-                    let mono_font = egui::FontId::monospace(12.0);
-                    let output_color = colors.blocks.output_text;
-                    let (plain_text, layout_job) = mosaicterm::ui::text::build_output_layout_job(
-                        &block.output,
-                        mono_font.clone(),
-                        output_color,
-                    );
-
-                    let job_for_layouter = layout_job;
-                    let mut layouter =
-                        move |ui: &egui::Ui, _buf: &dyn egui::TextBuffer, wrap_width: f32| {
-                            let mut j = job_for_layouter.clone();
-                            j.wrap.max_width = wrap_width;
-                            ui.fonts_mut(|f| f.layout_job(j))
-                        };
-                    let mut text_ref: &str = &plain_text;
-                    let output_id = ui.make_persistent_id(("output", &block.id));
-                    // The secondary press can move focus and clear the TextEdit selection.
-                    let previous_selection = right_click
-                        .and_then(|_| egui::TextEdit::load_state(ui.ctx(), output_id))
-                        .and_then(|state| state.cursor.char_range());
-                    let output = egui::TextEdit::multiline(&mut text_ref)
-                        .id(output_id)
-                        .font(mono_font)
-                        .desired_width(f32::INFINITY)
-                        .frame(egui::Frame::NONE)
-                        .layouter(&mut layouter)
-                        .show(ui);
-                    if right_click.is_some_and(|pos| output.response.interact_rect.contains(pos)) {
-                        selected_output = previous_selection
-                            .filter(|range| !range.is_empty())
-                            .map(|range| range.slice_str(&plain_text).to_owned());
-                    }
-                }
-            });
-        });
-
-        // Use the whole block rect for hover/context-menu hit testing.
-        // `frame_response.response.hovered()` is false while the pointer is
-        // over the interactive output TextEdit, which made right-clicking
-        // output do nothing.
-        let block_rect = frame_response.response.rect;
-        let is_hovered = ui.rect_contains_pointer(block_rect);
-
-        // Hover effect: fill the pre-reserved shape slot so the background draws BEHIND text
-        if is_hovered {
-            let rect = block_rect;
-
-            let hover_bg = egui::Color32::from_rgb(
-                colors.background.r().saturating_add(14),
-                colors.background.g().saturating_add(14),
-                colors.background.b().saturating_add(18),
-            );
-            ui.painter().set(
-                hover_bg_idx,
-                egui::Shape::rect_filled(rect, egui::CornerRadius::same(4), hover_bg),
-            );
-
-            // Border glow (on top is fine, these are decorative non-text shapes)
-            ui.painter().rect_stroke(
-                rect,
-                egui::CornerRadius::same(4),
-                egui::Stroke::new(
-                    0.5_f32,
-                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-                ),
-                egui::StrokeKind::Outside,
-            );
-
-            // Accent stripe on left edge
-            let stripe = egui::Rect::from_min_max(
-                egui::pos2(rect.left(), rect.top()),
-                egui::pos2(rect.left() + 2.5, rect.bottom()),
-            );
-            ui.painter().rect_filled(
-                stripe,
-                egui::CornerRadius {
-                    nw: 4,
-                    sw: 4,
-                    ne: 0,
-                    se: 0,
-                },
-                accent_color,
-            );
-        }
-
-        // Check the frame's visible bounds so text widgets cannot mask the click.
-        right_click
-            .filter(|_| ui.rect_contains_pointer(frame_response.response.rect))
-            .map(|position| BlockMenu {
-                block_id: block.id.clone(),
-                position,
-                layer: ui.layer_id(),
-                selected_output,
-            })
     }
 
     fn close_terminal(&self, terminal: Box<Terminal>) {
@@ -3603,8 +1205,10 @@ impl MosaicTermApp {
     }
 
     /// Install the completed launch in the pane that requested it.
-    fn poll_async_results(&mut self) {
+    fn poll_async_results(&mut self) -> bool {
+        let mut changed = false;
         while let Ok(result) = self.async_rx.try_recv() {
+            changed = true;
             match result {
                 AsyncResult::ShellStarted { pane_id, result } => {
                     let active = pane_id == self.pane_tree.active_id();
@@ -3689,10 +1293,11 @@ impl MosaicTermApp {
                 AsyncResult::InterruptSent { result: Ok(()), .. } => {}
             }
         }
+        changed
     }
 
-    fn poll_panes(&mut self) {
-        self.poll_pane();
+    fn poll_panes(&mut self) -> bool {
+        let mut changed = self.poll_pane();
         let active_id = self.pane_tree.active_id().to_string();
         let active_session_id = self
             .pane_tree
@@ -3711,16 +1316,17 @@ impl MosaicTermApp {
             self.state_manager
                 .set_active_session(pane.session_id.clone());
             std::mem::swap(&mut self.pane, &mut pane.session);
-            self.poll_pane();
+            changed |= self.poll_pane();
             let pane = self.pane_tree.find_pane_mut(&id).expect("pane in tree");
             std::mem::swap(&mut self.pane, &mut pane.session);
         }
         self.state_manager.set_active_session(active_session_id);
         self.state_manager
             .set_status_message(self.pane.status_message.clone());
+        changed
     }
 
-    fn poll_pane(&mut self) {
+    fn poll_pane(&mut self) -> bool {
         let Some(handle) = self
             .pane
             .terminal
@@ -3728,14 +1334,20 @@ impl MosaicTermApp {
             .and_then(|terminal| terminal.pty_handle())
             .cloned()
         else {
-            return;
+            return false;
         };
 
+        let mut changed = false;
+        let before_command = self.pane.pending_block.is_some();
+        let before_prompt = self.pane.waiting_for_prompt;
         // Bound per-frame work so a noisy process cannot starve other panes or the UI.
         for _ in 0..64 {
             match executor::block_on(self.pty_manager.try_read_output_now(&handle)) {
                 Ok(data) if data.is_empty() => break,
-                Ok(data) => self.process_pane_output(data),
+                Ok(data) => {
+                    self.process_pane_output(data);
+                    changed = true;
+                }
                 Err(
                     mosaicterm::error::Error::PtyStreamDisconnected
                     | mosaicterm::error::Error::PtyStreamsNotFound { .. },
@@ -3762,11 +1374,11 @@ impl MosaicTermApp {
                     } else {
                         "Shell closed".to_string()
                     }));
-                    return;
+                    return true;
                 }
                 Err(error) => {
                     warn!("Could not read pane output: {error}");
-                    return;
+                    return changed;
                 }
             }
         }
@@ -3786,7 +1398,13 @@ impl MosaicTermApp {
             }
         }
 
+        let before_timeout = self.state_manager.last_command_time().is_some();
         self.check_command_timeout(&handle);
+        self.pane.waiting_for_prompt = self.pane.awaiting_shell_prompt();
+        changed
+            || before_timeout != self.state_manager.last_command_time().is_some()
+            || before_command != self.pane.pending_block.is_some()
+            || before_prompt != self.pane.waiting_for_prompt
     }
 
     fn integrated_shell_ready(&self) -> bool {
@@ -3828,6 +1446,33 @@ impl MosaicTermApp {
     fn apply_terminal_event(&mut self, event: TerminalEvent) {
         match event {
             TerminalEvent::Reset => self.pane.program_statuses.clear(),
+            TerminalEvent::AlternateScreen(true) => {
+                let screen = &mut self.pane.tui_overlay;
+                if !screen.is_active() || screen.has_exited() {
+                    if let Some(command) = self.pane.pending_block.as_ref().and_then(|id| {
+                        self.state_manager
+                            .get_command_history()
+                            .iter()
+                            .rev()
+                            .find(|block| &block.id == id)
+                            .map(|block| block.command.clone())
+                    }) {
+                        screen.start(command);
+                        self.last_tui_escape = None;
+                        if let Some(id) = self.pane.pending_block.as_deref() {
+                            self.state_manager
+                                .update_command_block_status(id, ExecutionStatus::TuiMode);
+                        }
+                    }
+                }
+                screen.note_alt_screen_enter();
+            }
+            TerminalEvent::AlternateScreen(false) => {
+                if self.pane.tui_overlay.is_active() && self.pane.tui_overlay.saw_alt_screen() {
+                    self.pane.tui_overlay.mark_exited();
+                    self.pane_focus_requested = true;
+                }
+            }
             TerminalEvent::Program(ProgramEvent::Query) => {
                 if let Some(handle) = self
                     .pane
@@ -3876,7 +1521,7 @@ impl MosaicTermApp {
             return;
         }
 
-        if self.pane.tui_overlay.is_active() {
+        if self.pane.tui_overlay.is_active() && !self.pane.tui_overlay.has_exited() {
             self.pane.tui_overlay.add_raw_output(&data);
             let reply = self.pane.tui_overlay.take_pty_replies();
             if !reply.is_empty() {
@@ -3903,20 +1548,7 @@ impl MosaicTermApp {
                         .collect();
                     self.append_output_lines(lines);
                 }
-            } else if !self.integrated_shell_ready() {
-                if data.windows(8).any(|window| window == b"\x1b[?1049h")
-                    || data.windows(6).any(|window| window == b"\x1b[?47h")
-                {
-                    self.pane.tui_overlay.note_alt_screen_enter();
-                }
-                if !self.pane.tui_overlay.in_grace_period()
-                    && self.pane.tui_overlay.saw_alt_screen()
-                    && (data.windows(8).any(|window| window == b"\x1b[?1049l")
-                        || data.windows(6).any(|window| window == b"\x1b[?47l"))
-                {
-                    self.finish_pending_block(None, false);
-                    self.pane.tui_overlay.mark_exited();
-                }
+                self.pane_focus_requested = true;
             }
         } else {
             let text = String::from_utf8_lossy(&data);
@@ -4024,12 +1656,13 @@ impl MosaicTermApp {
 
         self.pane.ssh_prompt_buffer.push_str(text);
         trim_output_tail(&mut self.pane.ssh_prompt_buffer);
-        if !self.pane.ssh_prompt_overlay.is_active() {
-            if let Some((prompt_type, message)) =
-                mosaicterm::ui::SshPromptOverlay::detect_ssh_prompt(&self.pane.ssh_prompt_buffer)
-            {
-                self.pane.ssh_prompt_overlay.show(prompt_type, message);
+        if self.pane.auth_prompt.is_none() {
+            if let Some((kind, message)) = mosaicterm::terminal::ssh_prompt::SshPromptType::detect(
+                &self.pane.ssh_prompt_buffer,
+            ) {
+                self.pane.auth_prompt = Some(auth::AuthPrompt::new(kind, &message));
                 self.pane.ssh_prompt_buffer.clear();
+                self.close_input_popups();
                 return true;
             }
         }
@@ -4146,9 +1779,14 @@ impl MosaicTermApp {
     }
 
     fn finish_pending_block(&mut self, exit_code: Option<i32>, shell_closed: bool) {
+        self.pane.auth_prompt = None;
         let Some(id) = self.pane.pending_block.take() else {
             return;
         };
+        if self.pane.tui_overlay.is_active() {
+            self.pane.tui_overlay.mark_exited();
+            self.pane_focus_requested = true;
+        }
         let elapsed = self
             .state_manager
             .last_command_time()
@@ -4687,7 +2325,7 @@ mod tests {
             .output[0]
             .text
             .clone();
-        eframe::App::on_exit(&mut app, None);
+        app.shutdown();
         drop(app);
 
         let mut restored = MosaicTermApp::new();
@@ -4754,7 +2392,7 @@ mod tests {
                 .text,
             first_output
         );
-        eframe::App::on_exit(&mut restored, None);
+        restored.shutdown();
         first_id.end().unwrap();
         second_id.end().unwrap();
         let sessions = SessionHost::default().list().unwrap();
@@ -4912,20 +2550,9 @@ mod tests {
         poll_until(&mut app, |_| ready.exists());
         assert!(app.pane.tui_overlay.is_active());
 
-        let ctx = egui::Context::default();
-        for area in [egui::vec2(640.0, 420.0), egui::vec2(900.0, 660.0)] {
-            let _ = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, area)),
-                    ..Default::default()
-                },
-                |ui| {
-                    let ctx = ui.ctx().clone();
-                    app.pane.tui_overlay.render(&ctx, ui);
-                },
-            );
-            let new_size = app.pane.tui_overlay.take_pending_resize().unwrap();
-            MosaicTermApp::resize_session(&app.pty_manager, &mut app.pane, new_size);
+        for (width, height) in [(640.0, 420.0), (900.0, 660.0)] {
+            app.tui_viewport = [width, height];
+            app.resize_fullscreen(1.0);
         }
         let (rows, cols) = app.pane.pty_size.unwrap();
         let handle = app
@@ -4959,3 +2586,6 @@ mod tests {
         executor::block_on(app.pane.terminal.take().unwrap().close());
     }
 }
+
+#[cfg(test)]
+mod view_tests;

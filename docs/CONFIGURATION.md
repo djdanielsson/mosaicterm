@@ -38,10 +38,14 @@ Both `.toml` and `.json` files are supported. The current working directory is i
 | `MOSAICTERM_CONFIG` | Override config file path |
 | `MOSAICTERM_DEBUG` | Enable debug mode (`1` or `true`) |
 | `RUST_LOG` | Logging filter, e.g. `error`, `warn`, `info`, `debug`, `trace` |
-| `MOSAICTERM_FORCE_X11` | Force the X11 backend on Wayland systems |
+| `RUNE_UNIX_BACKEND=x11` | Select Rune's X11 backend on Linux |
 | `MOSAICTERM_GHOSTTY_VT` | Absolute path to a libghostty-vt 1.x shared library for the TUI overlay |
 
 ---
+
+## Live Reload
+
+MosaicTerm watches the configuration file it loaded at startup, including saves that replace the file. Theme, font and prompt changes apply to the running UI. New shells use the updated shell settings. A malformed edit leaves the last valid configuration active. A command-line theme override applies to reloads too.
 
 ## Full Example Config
 
@@ -52,7 +56,7 @@ Below is a config file showing the available options with their defaults.
 
 [ui]
 # Font family for terminal text. MosaicTerm searches OS font directories
-# and falls back to the built-in monospace font.
+# and registers the font with Rune. If missing, Rune uses the bundled IBM Plex Mono font.
 font_family = "JetBrains Mono"
 
 # Font size in points
@@ -61,9 +65,11 @@ font_size = 12
 # Maximum lines kept in scrollback history
 scrollback_lines = 100000
 
-# Built-in theme preset name tracked by ThemeManager: "default-dark" | "default-light" | "high-contrast"
-# Active UI colors come from the [ui.theme] overrides below (defaults match default-dark).
+# Built-in theme palette. Override specific entries under [ui.theme].
 theme_name = "default-dark"
+
+# Optional ANSI palette. Values: monokai, solarized_dark, solarized_light, dracula, nord.
+# ansi_preset = "nord"
 
 # Enable smooth scrolling
 smooth_scrolling = true
@@ -199,6 +205,7 @@ auto_restore = false
 # ssh_host = "build-host"
 
 # ─── Key Bindings ────────────────────────────────────────────
+# new_tab, close_tab, next_tab and prev_tab act on panes.
 
 [key_bindings.bindings.interrupt]
 key = "Ctrl+C"
