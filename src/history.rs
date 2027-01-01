@@ -60,11 +60,18 @@ impl HistoryManager {
 
     /// Load history from file
     pub fn load(&mut self) -> Result<()> {
-        if !self.history_file.exists() {
-            // Create empty history file with secure permissions
-            File::create(&self.history_file)?;
-            Self::set_secure_permissions(&self.history_file)?;
-            return Ok(());
+        match std::fs::symlink_metadata(&self.history_file) {
+            Ok(metadata) => {
+                Self::reject_symlink(&self.history_file, &metadata)?;
+                // Tighten permissions on pre-existing files before reading.
+                Self::set_secure_permissions(&self.history_file)?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Create the history file atomically with owner-only permissions.
+                Self::create_secure_file(&self.history_file)?;
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
         }
 
         let file = File::open(&self.history_file)?;
@@ -88,12 +95,52 @@ impl HistoryManager {
 
     /// Save history to file
     pub fn save(&self) -> Result<()> {
-        let mut file = File::create(&self.history_file)?;
-        for entry in &self.history {
-            writeln!(file, "{}", entry)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // Reject symlinks before replacing the file.
+            if let Ok(metadata) = std::fs::symlink_metadata(&self.history_file) {
+                Self::reject_symlink(&self.history_file, &metadata)?;
+            }
+
+            let parent = self
+                .history_file
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+
+            // Write to a private temporary file in the same directory, then
+            // atomically rename it into place so the history file is never
+            // observable with permissive permissions or partial contents.
+            let tmp = tempfile::Builder::new()
+                .prefix(".mosaicterm_history.")
+                .tempfile_in(parent)?;
+            let mut perms = tmp.as_file().metadata()?.permissions();
+            perms.set_mode(0o600);
+            tmp.as_file().set_permissions(perms)?;
+
+            {
+                let mut file = tmp.as_file();
+                for entry in &self.history {
+                    writeln!(file, "{}", entry)?;
+                }
+                file.flush()?;
+            }
+
+            tmp.persist(&self.history_file).map_err(|err| err.error)?;
+            Ok(())
         }
-        Self::set_secure_permissions(&self.history_file)?;
-        Ok(())
+        #[cfg(not(unix))]
+        {
+            // Windows: File permissions are handled by NTFS ACLs in the
+            // user's home directory, which is already protected.
+            let mut file = File::create(&self.history_file)?;
+            for entry in &self.history {
+                writeln!(file, "{}", entry)?;
+            }
+            Ok(())
+        }
     }
 
     /// Add a command to history
@@ -194,14 +241,56 @@ impl HistoryManager {
     /// Clear all history
     pub fn clear(&mut self) -> Result<()> {
         self.history.clear();
-        File::create(&self.history_file)?;
-        Self::set_secure_permissions(&self.history_file)?;
+        self.save()?;
         Ok(())
     }
 
     /// Get history file path
     pub fn history_file(&self) -> &Path {
         &self.history_file
+    }
+
+    /// Reject symlinks at the history file path.
+    fn reject_symlink(path: &Path, metadata: &std::fs::Metadata) -> Result<()> {
+        if metadata.file_type().is_symlink() {
+            return Err(anyhow::anyhow!(
+                "Refusing to use symlinked history file: {}",
+                path.display()
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Create an empty history file with owner-only permissions from creation.
+    fn create_secure_file(path: &Path) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::io::ErrorKind;
+            use std::os::unix::fs::OpenOptionsExt;
+
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+            {
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    // Another writer won the race; verify it and tighten it.
+                    let metadata = std::fs::symlink_metadata(path)?;
+                    Self::reject_symlink(path, &metadata)?;
+                }
+                Err(err) => return Err(err.into()),
+            }
+            Self::set_secure_permissions(path)?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            File::create(path)?;
+            Ok(())
+        }
     }
 
     /// Set secure file permissions (Unix: 0600, owner read/write only)
@@ -326,6 +415,117 @@ mod tests {
 
         let results = manager.search("gst");
         assert!(results.iter().any(|r| r.contains("git status")));
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_new_history_file_is_created_with_secure_permissions() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let history_path = temp_dir.path().join("new_history.txt");
+
+        let _manager = HistoryManager::with_path(history_path.clone()).unwrap();
+
+        assert!(history_path.exists());
+        assert_eq!(
+            mode_of(&history_path),
+            0o600,
+            "Newly created history file must have 0600 permissions from creation"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_existing_permissive_history_file_is_tightened_on_load() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let history_path = temp_dir.path().join("existing_history.txt");
+        {
+            let mut file = File::create(&history_path).unwrap();
+            writeln!(file, "ls -la").unwrap();
+        }
+        std::fs::set_permissions(&history_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let manager = HistoryManager::with_path(history_path.clone()).unwrap();
+
+        assert_eq!(
+            mode_of(&history_path),
+            0o600,
+            "Pre-existing history file must be tightened to 0600 on load"
+        );
+        assert_eq!(manager.entries().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_save_tightens_existing_permissive_file_and_replaces_atomically() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let history_path = temp_dir.path().join("save_history.txt");
+        let mut manager = HistoryManager::with_path(history_path.clone()).unwrap();
+        manager.history.push_back("pwd".to_string());
+
+        std::fs::set_permissions(&history_path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        manager.save().unwrap();
+
+        assert_eq!(
+            mode_of(&history_path),
+            0o600,
+            "Save must not preserve permissive mode on an existing history file"
+        );
+        assert_eq!(std::fs::read_to_string(&history_path).unwrap(), "pwd\n");
+        // No temporary files should be left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(temp_dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .filter(|name| name != "save_history.txt")
+            .collect();
+        assert!(leftovers.is_empty(), "Leftover temp files: {:?}", leftovers);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_clear_tightens_permissive_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let history_path = temp_dir.path().join("clear_history.txt");
+        let mut manager = HistoryManager::with_path(history_path.clone()).unwrap();
+        manager.add("ls".to_string()).unwrap();
+
+        std::fs::set_permissions(&history_path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        manager.clear().unwrap();
+
+        assert_eq!(
+            mode_of(&history_path),
+            0o600,
+            "Clear must not leave a permissive history file"
+        );
+        assert_eq!(std::fs::read_to_string(&history_path).unwrap(), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_symlink_history_file_is_rejected() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let target = temp_dir.path().join("target.txt");
+        std::fs::write(&target, "secret\n").unwrap();
+        let link = temp_dir.path().join("history_link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(
+            HistoryManager::with_path(link).is_err(),
+            "Symlinked history files must not be followed"
+        );
     }
 
     #[test]
