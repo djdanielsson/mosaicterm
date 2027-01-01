@@ -2,7 +2,7 @@
 name = "mosaicterm"
 version = "0.5.1"
 edition = "2021"
-rust-version = "1.95"
+rust-version = "1.99"
 authors = ["David Danielsson"]
 description = "A Rust GUI terminal emulator inspired by Warp with block-based command history"
 license = "MIT"
@@ -13,6 +13,10 @@ homepage = "https://github.com/djdanielsson/mosaicterm"
 
 [dependencies]
 # GUI Framework
+rune = { git = "https://github.com/anomalyco/rune", rev = "4152d10f0851e4ccf59921f4c1870e01fdf9b9eb", default-features = false, features = [
+    "accessibility", "cpu-boot", "embedded-fonts", "retained-paint", "terminal-grid",
+    "text-edit", "tooling", "virtual-list", "x11", "metal-backend", "dx12-backend",
+] }
 # Note: egui is re-exported by eframe, use eframe::egui for consistency
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "persistence", "wayland", "x11"] }
 
