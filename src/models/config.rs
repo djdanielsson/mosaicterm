@@ -1034,6 +1034,8 @@ mod tests {
     fn test_deserialize_non_ascii_color_returns_error() {
         #[derive(Deserialize)]
         struct Wrapper {
+            // Field only exists so TOML deserialization exercises `Color`.
+            #[allow(dead_code)]
             color: Color,
         }
 
