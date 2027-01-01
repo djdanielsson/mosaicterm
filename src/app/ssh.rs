@@ -95,8 +95,10 @@ impl MosaicTermApp {
                 if let Some(at_pos) = p.find('@') {
                     // Find where user@host ends (usually at : or space or $)
                     let start = p[..at_pos]
-                        .rfind(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-                        .map(|i| i + 1)
+                        .char_indices()
+                        .rev()
+                        .find(|(_, c)| !c.is_alphanumeric() && *c != '_' && *c != '-')
+                        .map(|(i, c)| i + c.len_utf8())
                         .unwrap_or(0);
                     let end = p[at_pos..]
                         .find([':', ' ', '$', '%', '>'])
@@ -422,6 +424,32 @@ mod tests {
         assert!(!MosaicTermApp::is_local_prompt_static(
             None,
             "user@local:~$ "
+        ));
+    }
+
+    #[test]
+    fn test_is_local_prompt_multibyte_character_before_at() {
+        let remote = Some("🔥@remote:~$ ".to_string());
+        assert!(MosaicTermApp::is_local_prompt_static(
+            remote.as_ref(),
+            "🔥@local:~$ "
+        ));
+        assert!(!MosaicTermApp::is_local_prompt_static(
+            remote.as_ref(),
+            "🔥@remote:/tmp$ "
+        ));
+    }
+
+    #[test]
+    fn test_is_local_prompt_multibyte_prefix_before_user() {
+        let remote = Some("🔥user@remote:~$ ".to_string());
+        assert!(MosaicTermApp::is_local_prompt_static(
+            remote.as_ref(),
+            "🔥user@local:~$ "
+        ));
+        assert!(!MosaicTermApp::is_local_prompt_static(
+            remote.as_ref(),
+            "🔥user@remote:/tmp$ "
         ));
     }
 
