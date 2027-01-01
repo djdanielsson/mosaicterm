@@ -15,7 +15,7 @@ pub struct CommandInputProcessor {
     history_position: Option<usize>,
     /// Current command being edited
     current_command: String,
-    /// Cursor position in current command
+    /// Cursor position in current command (byte offset at a char boundary)
     cursor_position: usize,
     /// Multi-line command buffer
     multi_line_buffer: Vec<String>,
@@ -95,8 +95,14 @@ impl CommandInputProcessor {
     /// Process backspace
     fn process_backspace(&mut self) -> InputResult {
         if self.cursor_position > 0 {
-            self.current_command.remove(self.cursor_position - 1);
-            self.cursor_position -= 1;
+            let char_start = self
+                .current_command
+                .get(..self.cursor_position)
+                .and_then(|prefix| prefix.char_indices().next_back())
+                .map(|(idx, _)| idx)
+                .unwrap_or(0);
+            self.current_command.remove(char_start);
+            self.cursor_position = char_start;
             InputResult::TextChanged
         } else {
             InputResult::NoOp
@@ -105,12 +111,14 @@ impl CommandInputProcessor {
 
     /// Insert character at cursor position
     fn insert_char(&mut self, ch: char) -> InputResult {
+        let char_len = ch.len_utf8();
         if self.cursor_position >= self.current_command.len() {
             self.current_command.push(ch);
+            self.cursor_position = self.current_command.len();
         } else {
             self.current_command.insert(self.cursor_position, ch);
+            self.cursor_position += char_len;
         }
-        self.cursor_position += 1;
         InputResult::TextChanged
     }
 
@@ -166,7 +174,13 @@ impl CommandInputProcessor {
     /// Move cursor left
     fn cursor_left(&mut self) -> InputResult {
         if self.cursor_position > 0 {
-            self.cursor_position -= 1;
+            let char_start = self
+                .current_command
+                .get(..self.cursor_position)
+                .and_then(|prefix| prefix.char_indices().next_back())
+                .map(|(idx, _)| idx)
+                .unwrap_or(0);
+            self.cursor_position = char_start;
             InputResult::CursorMoved
         } else {
             InputResult::NoOp
@@ -176,7 +190,9 @@ impl CommandInputProcessor {
     /// Move cursor right
     fn cursor_right(&mut self) -> InputResult {
         if self.cursor_position < self.current_command.len() {
-            self.cursor_position += 1;
+            if let Some(ch) = self.current_command[self.cursor_position..].chars().next() {
+                self.cursor_position += ch.len_utf8();
+            }
             InputResult::CursorMoved
         } else {
             InputResult::NoOp
@@ -623,5 +639,129 @@ mod tests {
 
         let result = processor.process_char('\x1b');
         assert_eq!(result, InputResult::EscapeSequence);
+    }
+
+    #[test]
+    fn test_insert_multibyte_char_then_ascii() {
+        let mut processor = CommandInputProcessor::new();
+
+        assert_eq!(processor.process_char('é'), InputResult::TextChanged);
+        assert_eq!(processor.process_char('x'), InputResult::TextChanged);
+        assert_eq!(processor.current_command(), "éx");
+        assert_eq!(processor.cursor_position(), "éx".len());
+    }
+
+    #[test]
+    fn test_insert_multibyte_char_in_middle() {
+        let mut processor = CommandInputProcessor::new();
+        processor.set_current_command("ab".to_string());
+
+        // Move cursor between 'a' and 'b'
+        assert_eq!(
+            processor.process_escape_sequence("[D"),
+            InputResult::CursorMoved
+        );
+        assert_eq!(processor.process_char('é'), InputResult::TextChanged);
+        assert_eq!(processor.current_command(), "aéb");
+        assert_eq!(processor.cursor_position(), "aé".len());
+    }
+
+    #[test]
+    fn test_backspace_multibyte() {
+        let mut processor = CommandInputProcessor::new();
+        processor.set_current_command("éx".to_string());
+
+        assert_eq!(processor.process_char('\x7f'), InputResult::TextChanged);
+        assert_eq!(processor.current_command(), "é");
+        assert_eq!(processor.cursor_position(), "é".len());
+
+        assert_eq!(processor.process_char('\x7f'), InputResult::TextChanged);
+        assert_eq!(processor.current_command(), "");
+        assert_eq!(processor.cursor_position(), 0);
+        assert_eq!(processor.process_char('\x7f'), InputResult::NoOp);
+    }
+
+    #[test]
+    fn test_cursor_movement_multibyte() {
+        let mut processor = CommandInputProcessor::new();
+        processor.set_current_command("aéb".to_string());
+
+        // Left over 'b' -> cursor at end of "aé"
+        assert_eq!(
+            processor.process_escape_sequence("[D"),
+            InputResult::CursorMoved
+        );
+        assert_eq!(processor.cursor_position(), "aé".len());
+
+        // Left over 'é' -> cursor after 'a'
+        assert_eq!(
+            processor.process_escape_sequence("[D"),
+            InputResult::CursorMoved
+        );
+        assert_eq!(processor.cursor_position(), "a".len());
+
+        // Right over 'é' -> cursor after 'é'
+        assert_eq!(
+            processor.process_escape_sequence("[C"),
+            InputResult::CursorMoved
+        );
+        assert_eq!(processor.cursor_position(), "aé".len());
+
+        // Home/End with multibyte content
+        assert_eq!(
+            processor.process_escape_sequence("[H"),
+            InputResult::CursorMoved
+        );
+        assert_eq!(processor.cursor_position(), 0);
+
+        assert_eq!(
+            processor.process_escape_sequence("[F"),
+            InputResult::CursorMoved
+        );
+        assert_eq!(processor.cursor_position(), "aéb".len());
+    }
+
+    #[test]
+    fn test_tab_completion_multibyte_prefix() {
+        let mut processor = CommandInputProcessor::new();
+        processor.add_to_history("écho hello".to_string());
+        processor.add_to_history("écho world".to_string());
+        processor.set_current_command("é".to_string());
+
+        match processor.process_char('\t') {
+            InputResult::CompletionSuggestions(suggestions) => {
+                assert_eq!(suggestions.len(), 2);
+                assert!(suggestions.contains(&"écho hello".to_string()));
+            }
+            other => panic!("Expected CompletionSuggestions, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_single_tab_completion_multibyte_sets_cursor_at_end() {
+        let mut processor = CommandInputProcessor::new();
+        processor.add_to_history("écho hello".to_string());
+        processor.set_current_command("écho".to_string());
+
+        assert_eq!(processor.process_char('\t'), InputResult::TextChanged);
+        assert_eq!(processor.current_command(), "écho hello");
+        assert_eq!(processor.cursor_position(), "écho hello".len());
+    }
+
+    #[test]
+    fn test_history_navigation_multibyte_cursor_at_end() {
+        let mut processor = CommandInputProcessor::new();
+        processor.add_to_history("écho héllo".to_string());
+
+        assert_eq!(
+            processor.process_escape_sequence("[A"),
+            InputResult::TextChanged
+        );
+        assert_eq!(processor.current_command(), "écho héllo");
+        assert_eq!(processor.cursor_position(), "écho héllo".len());
+
+        // Appending after recall should not panic
+        assert_eq!(processor.process_char('!'), InputResult::TextChanged);
+        assert_eq!(processor.current_command(), "écho héllo!");
     }
 }
